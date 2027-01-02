@@ -74,7 +74,84 @@ check("suffix instruction present", Prompt.build(mid, model: "qwen2.5:3b").promp
 check("gemma template", Prompt.build(pc, model: "gemma3:4b").prompt.hasSuffix("<start_of_turn>user\nHi Alex, thanks for the"))
 check("qwen3 disables thinking when it answers", Prompt.build(gap, model: "qwen3:8b").prompt.contains("</think>"))
 check("unknown model plain", Prompt.build(pc, model: "foo:1b").prompt == "Hi Alex, thanks for the")
+
+print("-- form field")
+check("short labels kept", ScreenLines.labels(["Institution", "Please tell us about your previous employment history today", "North Yard", "Repair Shop"], skipping: "Institution") == "North Yard\nRepair Shop")
+check("institution wants a fact", FieldFacts.wantsFact("Institution"))
+check("file name is not a person's name", !FieldFacts.wantsFact("File name"))
+check("search box is skipped", FieldFacts.isSearch("Address and search bar"))
+check("blank institution field is worth a look", FieldFacts.shouldLook(typed: "", label: "Institution", singleLine: true, resumeSaved: false))
+check("blank search field is not", !FieldFacts.shouldLook(typed: "", label: "Search", singleLine: true, resumeSaved: true))
+check("one letter in a tall field does not look", !FieldFacts.shouldLook(typed: "H", label: "", singleLine: false, resumeSaved: true))
+check("one letter in a one-line field with a résumé does", FieldFacts.shouldLook(typed: "H", label: "", singleLine: true, resumeSaved: true))
+var form = PromptContext(prefix: "")
+form.fieldLabel = "Institution"
+form.nearby = "Repair Shop"
+form.resume = "Mechanic at North Yard Garage, 2018 to 2022."
+form.voiceExamples = ["Cheers, talk soon!"]
+form.appName = "Google Chrome"
+form.windowTitle = "Sample form"
+let formPrompt = Prompt.build(form, model: "qwen2.5:3b").prompt
+check("form prompt names the field", formPrompt.contains("labeled “Institution”"))
+check("form prompt keeps the short line", formPrompt.contains("Repair Shop"))
+check("form prompt includes the résumé", formPrompt.contains("North Yard"))
+check("form prompt asks for the value", formPrompt.contains("only its value") && formPrompt.contains("only the value"))
+check("form prompt skips saved sentences", !formPrompt.contains("Cheers, talk soon!"))
+check("form value is the assistant reply", formPrompt.contains("<|im_start|>assistant\n"))
+var mail = PromptContext(prefix: "Hi Alex, thanks for the update on the schedule and I wanted to add one more thing")
+mail.fieldLabel = "Message body"
+mail.screenText = "Please bring printed copies."
+mail.resume = form.resume
+check("a long message is the field", FieldFacts.kind(mail) == .field)
+let mailPrompt = Prompt.build(mail, model: "qwen2.5:3b").prompt
+check("a long message keeps the page and the field name", mailPrompt.contains("Message body") && mailPrompt.contains("printed copies") && mailPrompt.contains("what belongs in"))
+check("a long message is not a one-word value", !mailPrompt.contains("only its value"))
+check("a long message does not take the résumé", !mailPrompt.contains("North Yard"))
+var comment = PromptContext(prefix: "")
+comment.fieldLabel = "Comment"
+comment.resume = form.resume
+check("a comment box is filled as that field", FieldFacts.kind(comment) == .field)
+check("a comment box does not take the résumé", !Prompt.build(comment, model: "qwen2.5:3b").prompt.contains("North Yard"))
+var search = PromptContext(prefix: "jet")
+search.fieldLabel = "Search"
+search.nearby = "Certification status"
+search.resume = form.resume
+search.facts = "North Yard"
+check("a search field is asked for its value", FieldFacts.kind(search) == .field)
+let searchPrompt = Prompt.build(search, model: "qwen2.5:3b").prompt
+check("a search field uses the page", searchPrompt.contains("Certification status") && searchPrompt.contains("what belongs in"))
+check("a search field does not take the résumé", !searchPrompt.contains("Mechanic") && !searchPrompt.contains("North Yard"))
+var beside = PromptContext(prefix: "See you tomorrow")
+beside.screenText = "Gate B12"
+beside.nearby = "Denver"
+let besidePrompt = Prompt.build(beside, model: "qwen2.5:3b").prompt
+check("the page around a sentence is kept", besidePrompt.contains("Gate B12") && besidePrompt.contains("Denver"))
+var remembered = PromptContext(prefix: "")
+remembered.fieldLabel = "Institution"
+remembered.facts = "North Yard"
+check("saved facts fill the field without a résumé", FieldFacts.filling(remembered))
+let rememberedPrompt = Prompt.build(remembered, model: "qwen2.5:3b").prompt
+check("form prompt includes the saved fact", rememberedPrompt.contains("North Yard") && rememberedPrompt.contains("only its value"))
+var commentFacts = PromptContext(prefix: "")
+commentFacts.fieldLabel = "Comment"
+commentFacts.facts = "North Yard"
+check("a comment box does not take saved facts", FieldFacts.kind(commentFacts) == .field && !Prompt.build(commentFacts, model: "qwen2.5:3b").prompt.contains("North Yard"))
+check("a blank line with a saved fact is worth a look", FieldFacts.shouldLook(typed: "", label: "", singleLine: true, resumeSaved: false, factsSaved: true))
+check("a blank line with nothing saved is not", !FieldFacts.shouldLook(typed: "", label: "", singleLine: true, resumeSaved: false))
 check("british spelling note", Language.note(Locale(identifier: "en_GB")).contains("British"))
+check("catalog lists the nine models", ModelCatalog.all.count == 9)
+check("16 GB starts on Qwen 3 4B", ModelCatalog.recommended(memoryGB: 16) == "qwen3:4b-instruct")
+check("8 GB starts on the light model", ModelCatalog.recommended(memoryGB: 8) == "gemma3:1b")
+check("Qwen 3 8B fits 16 GB", ModelCatalog.fits(ModelCatalog.model(tag: "qwen3:8b")!, memoryGB: 16))
+check("26B needs more than 16 GB", !ModelCatalog.fits(ModelCatalog.model(tag: "gemma4:26b")!, memoryGB: 16))
+check("30B is not fetched on its own", !ModelCatalog.shouldFetch("qwen3:30b-instruct", memoryGB: 16))
+check("a typed tag is fetched", ModelCatalog.shouldFetch("qwen2.5:7b", memoryGB: 16))
+check("installed tag matches the :latest name", ModelCatalog.isInstalled(["qwen3:4b-instruct:latest"], tag: "qwen3:4b-instruct"))
+check("a longer tag is a different model", !ModelCatalog.isInstalled(["qwen3:4b-instruct:latest"], tag: "qwen3:4b"))
+check("the packaged server is the default", ModelHome.baseURL(env: [:], saved: nil) == "http://127.0.0.1:11435")
+check("the old Ollama port uses the packaged server", ModelHome.baseURL(env: [:], saved: "http://localhost:11434") == "http://127.0.0.1:11435")
+check("a server you set is kept", ModelHome.baseURL(env: [:], saved: "http://192.168.1.9:11434") == "http://192.168.1.9:11434")
+check("GHOSTY_URL wins", ModelHome.baseURL(env: ["GHOSTY_URL": "http://localhost:11434"], saved: nil) == "http://localhost:11434")
 mid.suffix = ""
 
 // MARK: cleaning
@@ -104,6 +181,43 @@ check("file mode 0600", (attrs?[.posixPermissions] as? NSNumber)?.intValue == 0o
 store.deleteAll()
 check("delete all", store.entries.isEmpty && VoiceStore(dir: vdir).entries.isEmpty)
 
+print("-- facts")
+let fdir = tmp.appendingPathComponent("facts")
+try? FileManager.default.createDirectory(at: fdir, withIntermediateDirectories: true)
+let factStore = FactStore(dir: fdir)
+check("one letter is not a fact", !factStore.record("E", label: "Institution", domain: "forms.example"))
+check("a sentence is not a fact", !factStore.record("I worked at North Yard for five years and then I left.", label: "Institution", domain: "forms.example"))
+check("a search is not a fact", !factStore.record("North Yard", label: "Search flights", domain: "forms.example"))
+check("a token is not a fact", !factStore.record("token_example_abcdefghij", label: "Institution", domain: "forms.example"))
+check("a short answer is saved", factStore.record("North Yard", label: "Institution", domain: "forms.example"))
+factStore.record("Community College", label: "Institution", domain: "example.com", now: Date().addingTimeInterval(-100))
+factStore.record("555-0100", label: "Phone", domain: "forms.example", now: Date().addingTimeInterval(-50))
+let factLines = factStore.lines(domain: "forms.example", label: "Institution")
+func factNamed(_ lines: [String], _ text: String) -> Int? { lines.firstIndex { $0 == text || $0.hasPrefix(text + " (") } }
+check("same site comes first", factLines.first?.hasPrefix("North Yard") == true, "\(factLines)")
+check("same label from another site follows", (factNamed(factLines, "Community College") ?? -1) > (factNamed(factLines, "North Yard") ?? 99))
+factStore.record("north yard", label: "School", domain: "forms.example")
+check("same answer is stored once", factStore.entries.filter { FactStore.normalize($0.text) == "north yard" && $0.domain == "forms.example" }.count == 1)
+factStore.record("North Yard Garage", label: "Institution", domain: "forms.example")
+check("a longer answer replaces its stub", !factStore.entries.contains { $0.domain == "forms.example" && FactStore.normalize($0.text) == "north yard" })
+check("facts persisted", FactStore(dir: fdir).entries.contains { $0.text == "North Yard Garage" })
+let factBytes = (try? Data(contentsOf: factStore.url)) ?? Data()
+check("facts file is encrypted", !factBytes.isEmpty && factBytes.range(of: Data("North Yard Garage".utf8)) == nil)
+let legacyDir = tmp.appendingPathComponent("legacy-facts")
+try? FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+let legacyJSON = #"[{"text":"Springfield","label":"City","domain":"maps.example","date":"2023-11-14T22:13:20Z"}]"#
+try? Data(legacyJSON.utf8).write(to: legacyDir.appendingPathComponent("facts.json"))
+let legacy = FactStore(dir: legacyDir)
+check("an older facts file still loads", legacy.entries.contains { $0.text == "Springfield" && $0.app.isEmpty && $0.window.isEmpty })
+factStore.record("Springfield", label: "City", domain: "maps.example", app: "Chrome", window: "Address", nearby: "Illinois", now: Date())
+let city = factStore.lines(domain: "maps.example", label: "City")
+check("a saved answer keeps where it was typed", city.contains { $0.contains("Springfield") && $0.contains("Address") && $0.contains("Illinois") }, "\(city)")
+let factMode = try? FileManager.default.attributesOfItem(atPath: factStore.url.path)
+check("facts file mode 0600", (factMode?[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+check("trimmed to the cap", FactStore.trimmed(Array(repeating: FactEntry(text: "A", label: "", domain: "d", date: Date()), count: 5), max: 2).count == 2)
+factStore.deleteAll()
+check("facts delete", factStore.entries.isEmpty && FactStore(dir: fdir).entries.isEmpty)
+
 // MARK: stats
 print("-- stats")
 let stats = Stats(dir: tmp)
@@ -127,6 +241,13 @@ do {
     check("idempotent", again == 0 && a.entries.count == 2)
     let raw = try Data(contentsOf: shared.appendingPathComponent("ghosty-voice.sync"))
     check("file is encrypted", !String(decoding: raw, as: UTF8.self).contains("first Mac"))
+    let fa = FactStore(dir: dirA), fb = FactStore(dir: dirB)
+    fa.record("North Yard", label: "Institution", domain: "forms.example", app: "Chrome", window: "Sample form", nearby: "Repair Shop")
+    try Sync.syncNow(store: a, folder: shared, passphrase: "hunter2", facts: fa)
+    try Sync.syncNow(store: b, folder: shared, passphrase: "hunter2", facts: fb)
+    check("short answers sync with the window around them", fb.entries.contains { $0.text == "North Yard" && $0.window == "Sample form" && $0.nearby == "Repair Shop" })
+    let factRaw = try Data(contentsOf: shared.appendingPathComponent("ghosty-facts.sync"))
+    check("synced short answers are encrypted", factRaw.range(of: Data("North Yard".utf8)) == nil)
 } catch { check("sync round trip", false, "\(error)") }
 do { try Sync.syncNow(store: a, folder: shared, passphrase: "wrong"); check("wrong passphrase rejected", false) }
 catch { check("wrong passphrase rejected", (error as? SyncError) == .badPassphrase, "\(error)") }
@@ -165,6 +286,18 @@ print("      per-app    -> \(perAppOut)")
 check("per-app instructions steer output", perAppOut.contains("!"))
 var none = PromptContext(prefix: "Dear team, ", language: Language.note())
 check("control without instructions has no exclamation", !(complete(none) ?? "").contains("!"))
+var school = PromptContext(prefix: "", language: Language.note())
+school.fieldLabel = "Institution"
+school.resume = "Mechanic at North Yard Garage, 2018 to 2022."
+let schoolOut = complete(school) ?? ""
+print("      institution -> \(schoolOut)")
+check("institution field uses the résumé", schoolOut.lowercased().contains("north yard") || schoolOut.lowercased().contains("garage"), schoolOut)
+var savedFact = PromptContext(prefix: "", language: Language.note())
+savedFact.fieldLabel = "Institution"
+savedFact.facts = "North Yard"
+let factOut = complete(savedFact) ?? ""
+print("      saved fact -> \(factOut)")
+check("institution field uses a saved fact", factOut.lowercased().contains("north yard"), factOut)
 // MARK: shortcuts / length / punctuation
 print("-- features")
 let sc = Shortcut(keyCode: 50, mods: Shortcuts.ctrl)
@@ -227,8 +360,46 @@ AppPrefs.set("domain:mail.example.com", "enabled", .off)
 check("site rule beats app rule", !AppPrefs.completionsEnabled(app: "com.apple.TextEdit", domain: "mail.example.com", enabledByDefault: true, legacyDisabled: false))
 check("legacy disabled list still honoured", !AppPrefs.completionsEnabled(app: "com.example.old", domain: nil, enabledByDefault: true, legacyDisabled: true))
 check("Passwords never recorded", !AppPrefs.recording(app: "com.apple.Passwords", domain: nil, global: true))
+check("1Password stays out", !AppPrefs.completionsEnabled(app: "com.1password.1password", domain: nil, enabledByDefault: true, legacyDisabled: false))
+check("1Password 7 stays out", !AppPrefs.completionsEnabled(app: "com.agilebits.onepassword7", domain: nil, enabledByDefault: true, legacyDisabled: false))
+check("Bitwarden stays out", !AppPrefs.completionsEnabled(app: "com.bitwarden.desktop", domain: nil, enabledByDefault: true, legacyDisabled: false))
+check("1Password is not recorded", !AppPrefs.recording(app: "com.1password.1password", domain: nil, global: true))
+check("Bitwarden is not recorded", !AppPrefs.recording(app: "com.bitwarden.desktop", domain: nil, global: true))
+check("Terminal still completes", AppPrefs.completionsEnabled(app: "com.apple.Terminal", domain: nil, enabledByDefault: true, legacyDisabled: false))
+check("Claude still completes", AppPrefs.completionsEnabled(app: "com.anthropic.claudefordesktop", domain: nil, enabledByDefault: true, legacyDisabled: false))
+AppPrefs.set("com.1password.1password", "enabled", .on)
+check("1Password can be turned back on", AppPrefs.completionsEnabled(app: "com.1password.1password", domain: nil, enabledByDefault: true, legacyDisabled: false))
 check("subtitle reports off", AppPrefs.subtitle("com.apple.Preview", enabledByDefault: true, legacyDisabled: false).contains("off"))
 AppPrefs.all = [:]
+
+var cache = CompletionCache()
+let cachedAt = Date(timeIntervalSince1970: 1_700_000_000)
+let instField = CompletionCache.fieldKey("Institution")
+let instPage = CompletionCache.pageKey(nearby: "North Yard\nRepair Shop", screen: "Certification form")
+cache.store(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "", completion: "North Yard Garage", now: cachedAt)
+check("cached institution fills a blank field", cache.rest(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "", now: cachedAt) == "North Yard Garage")
+check("cached institution keeps the rest", cache.rest(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "North", now: cachedAt.addingTimeInterval(1)) == " Yard Garage")
+check("a different word misses the cache", cache.rest(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "Penn", now: cachedAt.addingTimeInterval(1)) == nil)
+check("a different page misses the cache", cache.rest(model: "qwen3:4b-instruct", field: instField, page: CompletionCache.pageKey(nearby: "Other School", screen: "Certification form"), draft: "", now: cachedAt.addingTimeInterval(1)) == nil)
+check("a different model misses the cache", cache.rest(model: "gemma3:4b", field: instField, page: instPage, draft: "", now: cachedAt.addingTimeInterval(1)) == nil)
+var expired = CompletionCache()
+expired.store(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "", completion: "North Yard Garage", now: cachedAt)
+check("an old completion misses the cache", expired.rest(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "", now: cachedAt.addingTimeInterval(8)) == nil)
+var blank = CompletionCache()
+blank.store(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "", completion: "   ", now: cachedAt)
+check("an empty completion is not cached", blank.rest(model: "qwen3:4b-instruct", field: instField, page: instPage, draft: "", now: cachedAt) == nil)
+check("labels are the page when they exist", CompletionCache.pageKey(nearby: "School", screen: "this changes as you type") == CompletionCache.pageKey(nearby: "School", screen: "typed more"))
+let platterIcon = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in NSColor.systemBlue.setFill(); rect.fill(); return true }
+let platter = MenuPlatter.image(icon: platterIcon, count: "232")
+check("menu platter is wider than the icon", platter.size.width > platterIcon.size.width + 8)
+check("menu platter matches the status button", platter.size.height == 24)
+check("menu platter keeps its own colors", platter.isTemplate == false)
+if let tiff = platter.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let raw = rep.bitmapData {
+    let i = 12 * rep.bytesPerRow + 1 * (rep.bitsPerPixel / 8)
+    check("menu platter fill is the dark capsule", raw[i] == 28 && raw[i + 1] == 33 && raw[i + 2] == 42 && raw[i + 3] == 255)
+} else {
+    check("menu platter fill is the dark capsule", false, "no bitmap")
+}
 
 // statistics
 let sdir = tmp.appendingPathComponent("stats"); try? FileManager.default.createDirectory(at: sdir, withIntermediateDirectories: true)
@@ -506,7 +677,7 @@ check("stops at the end of the sentence", copy("needs more ") == "time.")
 check("goes on into the next sentence once there", copy("needs more time. ") == "Please bring printed copies.")
 check("common words alone are not a match", copy("of the ") == nil && copy("in the ") == nil)
 check("two ways to go on means no guess", copy("I spoke of the ", ["one of the people", "I spoke of the money", "I spoke of the people"]) == nil)
-check("unrelated text gets nothing", copy("Dear Alex, thanks for ") == nil && copy("") == nil)
+check("unrelated text gets nothing", copy("Dear Sam, thanks for ") == nil && copy("") == nil)
 check("a new line starts afresh", copy("The quarterly budget\n") == nil)
 check("the end of the text offers nothing", copy("bring printed copies. ") == nil)
 check("length setting limits it", copy("The quarterly ", page, 3) == "budget review moved")
@@ -522,6 +693,19 @@ check("looks after a pause", look.key(at: t0 + 16))
 look.screenMoved()
 check("looks after scrolling or switching", look.key(at: t0 + 19) && !look.key(at: t0 + 20))
 check("looks now and then during long typing", !look.key(at: t0 + 28) && !look.key(at: t0 + 36) && look.key(at: t0 + 40))
+let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+let formField = CGRect(x: 500, y: 400, width: 220, height: 28)
+let formCaret = CGRect(x: 510, y: 404, width: 2, height: 16)
+let crop = SeenText.neighborhood(caret: formCaret, field: formField, limit: display)
+check("the crop covers the field", crop.contains(CGPoint(x: formField.midX, y: formField.midY)))
+check("the crop starts above the field", crop.minY < formField.minY)
+check("the crop is a slice of the display", crop.width < display.width && crop.height < display.height && display.intersection(crop) == crop)
+let local = SeenText.localCrop(CGRect(x: 2000, y: 80, width: 300, height: 180), display: CGRect(x: 1920, y: 0, width: 1440, height: 900))
+check("crop origin is the display's top-left", local == CGRect(x: 80, y: 80, width: 300, height: 180))
+check("a sliver is not a crop", SeenText.neighborhood(caret: .zero, field: CGRect(x: 0, y: 0, width: 10, height: 10), limit: CGRect(x: 0, y: 0, width: 30, height: 30)).isNull)
+check("the crop is tall enough to cover the label above the field", formField.minY - crop.minY > 300)
+check("a short suggestion is typed", !Insertion.usesPaste("North Yard"))
+check("a long suggestion is pasted", Insertion.usesPaste(String(repeating: "a", count: 41)) && Insertion.usesPaste("line one\nline two"))
 
 // The same questions with and without the screen's text: the answers are only on the screen.
 let facts = "Can you confirm the plumber is coming on Wednesday at 3pm?\nThe invoice total for the Riverside project is $4,250.\nThe flight to Denver departs from gate B12."

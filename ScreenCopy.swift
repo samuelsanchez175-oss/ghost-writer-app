@@ -121,6 +121,22 @@ enum SeenText {
             return l.rect.midX > f.minX - 80 && l.rect.midX < f.maxX + 80
         }.sorted { $0.rect.minY < $1.rect.minY }.map { $0.text }
     }
+
+    /// A tight box around the field, taller above it, where a label sits. Null when the box would be a sliver.
+    static func neighborhood(caret: CGRect, field: CGRect?, limit: CGRect) -> CGRect {
+        let box = (field?.isEmpty == false) ? field! : caret
+        var r = CGRect(x: box.minX - 280, y: box.minY - 520, width: max(420, box.width + 360), height: box.height + 640)
+        if r.width > 980 { r.size.width = 980 }
+        if r.height > 820 { r.size.height = 820 }
+        r = r.intersection(limit)
+        guard r.width >= 80, r.height >= 48 else { return .null }
+        return r
+    }
+
+    /// `crop` in display-global points, as a source rectangle from that display's top-left.
+    static func localCrop(_ crop: CGRect, display: CGRect) -> CGRect {
+        CGRect(x: crop.minX - display.minX, y: crop.minY - display.minY, width: crop.width, height: crop.height)
+    }
 }
 
 /// When to look at the screen again. Reading is tied to what the user does, never to a timer.

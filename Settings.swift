@@ -246,6 +246,7 @@ final class HistoryController: NSObject, NSTableViewDataSource, NSTableViewDeleg
 final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, NSTextFieldDelegate, NSTextViewDelegate,
                                 NSTableViewDataSource, NSTableViewDelegate {
     let voice: VoiceStore
+    let facts: FactStore
     let stats: Stats
     let window: NSWindow
     lazy var history = HistoryController(voice: voice)
@@ -264,6 +265,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
 
     // controls that need updating after creation
     let model = NSComboBox()
+    let catalog = NSPopUpButton()
     let installField = NSTextField()
     let url = NSTextField()
     let status = NSTextField(labelWithString: "")
@@ -275,6 +277,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
     let goalDelayVal = NSTextField(labelWithString: "")
     let instructions = NSTextView()
     let appInstructions = NSTextView()
+    let resume = NSTextView()
     let statsLabel = NSTextField(labelWithString: "")
     let folderLabel = NSTextField(labelWithString: "No folder chosen")
     let passphrase = NSSecureTextField()
@@ -282,6 +285,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
     let batteryModel = NSPopUpButton()
     let goalModelPop = NSPopUpButton()
     var installed: [String] = []
+    var fillingCatalog = false
 
     // setup page
     let setupAX = NSTextField(labelWithString: "")
@@ -318,9 +322,10 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
 
     static let defaultInstructions = "Write in a friendly, professional and empathetic voice. Keep your sentences short, concise and readable."
 
-    init(voice: VoiceStore, stats: Stats) {
+    init(voice: VoiceStore, stats: Stats, facts: FactStore) {
         self.voice = voice
         self.stats = stats
+        self.facts = facts
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 660), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init()
         window.title = "Ghost Writer"
@@ -620,7 +625,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
             row("Input Monitoring", "Lets Ghost Writer see the Tab key (and your other shortcuts) so it can accept a suggestion.", setupIM),
             openIM,
             section("AI model"),
-            row("Ollama and model", "Ghost Writer runs a local model through Ollama. Nothing is sent to the internet.", setupModel),
+            row("Model", "Ghost Writer runs the model on this Mac. The first launch downloads the one that fits. Nothing you type is sent away.", setupModel),
             section("Optional"),
             row("macOS inline predictive text", "macOS can show its own gray suggestions in Notes, Mail and TextEdit, which clashes with Ghost Writer's blue ones. To turn it off:\n1. Click “Open Keyboard Settings”.\n2. Scroll to Text Input and click Edit… next to Input Sources.\n3. Switch off “Show inline predictive text”, then click Done.\nStatus is checked below; press “Check again” after changing it.", kb),
             setupPredict,
@@ -701,17 +706,17 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
 
     func runModelTest() {
         testModel.stringValue = "Asking the model…"
-        let model = setting("GHOSTY_MODEL", "qwen2.5:3b")
+        let model = modelName()
         var pc = PromptContext(prefix: "Thank you for your email. I wanted to follow up on the")
         pc.appName = "Ghost Writer test"
         let p = Prompt.build(pc, model: model)
         let t0 = Date()
-        _ = LLM.generate(model: model, baseURL: setting("GHOSTY_URL", "http://localhost:11434"), prompt: p.prompt, stops: p.stops,
+        _ = LLM.generate(model: model, baseURL: modelURL(), prompt: p.prompt, stops: p.stops,
                          numPredict: 24, temperature: 0.2, timeout: 60) { [weak self] raw in
             DispatchQueue.main.async {
                 let ms = Int(Date().timeIntervalSince(t0) * 1000)
                 guard let raw, let text = Clean.completion(raw, prefix: pc.prefix) else {
-                    self?.testModel.stringValue = raw == nil ? "⚠️ No answer. Is Ollama running and \(model) downloaded? (\(ms) ms)" : "⚠️ The model answered but nothing usable (\(ms) ms)"
+                    self?.testModel.stringValue = raw == nil ? "⚠️ No answer. Is \(model) downloaded? (\(ms) ms)" : "⚠️ The model answered but nothing usable (\(ms) ms)"
                     return
                 }
                 self?.testModel.stringValue = "✅ \(model) answered in \(ms) ms: “…the\(text)”"
@@ -727,30 +732,37 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
         setupPredict.stringValue = pred ? "⚠️ macOS inline predictive text is ON. Turn it off with the steps above." : "✅ macOS inline predictive text is off"
         setupPredict.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         setupModel.stringValue = "Checking…"
-        let base = setting("GHOSTY_URL", "http://localhost:11434")
-        let want = setting("GHOSTY_MODEL", "qwen2.5:3b")
+        let base = modelURL()
+        let want = modelName()
         guard let u = URL(string: base + "/api/tags") else { return }
         URLSession.shared.dataTask(with: u) { [weak self] data, _, _ in
             let names = ((try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String: Any])?["models"] as? [[String: Any]])?.compactMap { $0["name"] as? String }
             DispatchQueue.main.async {
-                guard let names else { self?.setupModel.stringValue = "⚠️ Can't reach Ollama"; return }
-                self?.setupModel.stringValue = names.contains(where: { $0 == want || $0.hasPrefix(want + ":") }) ? "✅ \(want) ready" : "⚠️ \(want) not downloaded"
+                guard let names else { self?.setupModel.stringValue = "⚠️ The model server isn't answering"; return }
+                self?.setupModel.stringValue = ModelCatalog.isInstalled(names, tag: want) ? "✅ \(want) ready" : "⚠️ \(want) not downloaded"
             }
         }.resume()
     }
 
     func generalPage() -> NSView {
-        model.delegate = self
-        model.completes = true
-        model.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        model.stringValue = setting("GHOSTY_MODEL", "qwen2.5:3b")
+        catalog.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        fillCatalog(installed: installed)
+        bind(catalog) { [weak self] c in
+            guard self?.fillingCatalog != true else { return }
+            let p = c as! NSPopUpButton
+            guard let tag = p.selectedItem?.representedObject as? String else { return }
+            defaults.set(tag, forKey: "GHOSTY_MODEL")
+            defaults.set(true, forKey: "catalogPicked")
+            self?.model.stringValue = tag
+        }
         url.delegate = self
         url.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        url.stringValue = setting("GHOSTY_URL", "http://localhost:11434")
-        installField.placeholderString = "e.g. gemma3:4b"
+        url.stringValue = modelURL()
+        url.placeholderString = ModelHome.managed
+        installField.placeholderString = "another tag"
         installField.widthAnchor.constraint(equalToConstant: 130).isActive = true
         status.textColor = .secondaryLabelColor
-        let m = NSStackView(views: [model, button("Refresh") { [weak self] in self?.loadModels() }]); m.spacing = 8
+        let m = NSStackView(views: [catalog, button("Download") { [weak self] in self?.downloadSelected() }, button("Refresh") { [weak self] in self?.loadModels() }]); m.spacing = 8
         let i = NSStackView(views: [installField, button("Download") { [weak self] in self?.installModel() }]); i.spacing = 8
         let login = NSSwitch()
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -767,17 +779,18 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
             defaults.set(Length.allCases[i].rawValue, forKey: "length")
         }
         let reveal = button("Reveal in Finder") {
-            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ollama/models")
-            NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: dir.path) ? dir : FileManager.default.homeDirectoryForCurrentUser])
+            let dir = Paths.dir.appendingPathComponent("models")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
         }
         return page([
             row("Launch Ghost Writer at login", nil, login),
             toggleRow("Show menu bar icon", "Display the Ghost Writer icon in the menu bar for quick access to settings and statistics. Opening Ghost Writer again always shows Settings.", key: "menuBarIcon", def: true),
             toggleRow("Show accessory button", "Display a small floating button in text fields that gives quick access to Ghost Writer's menu.", key: "accessory", def: true),
             section("AI Settings"),
-            row("AI model", "The Ollama model used for completions. Bigger models write better but respond slower.", m),
-            row("Get a model", "Download any model from the Ollama library.", i),
-            row("Ollama URL", nil, url),
+            row("AI model", "The same list Cotypist offers. A check mark means it is on this Mac. A model that needs more memory than this Mac has says so. Qwen 3 4B is the one that keeps up here.", m),
+            row("Other model", "A model tag from the Ollama library, if you want one that is not in the list.", i),
+            row("Model server", "Ghost Writer runs its own. Change this only to use a server you already run.", url),
             status,
             row("Model files", "Open the folder containing downloaded models.", reveal),
             section("Completion Settings"),
@@ -796,11 +809,16 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
     }
 
     func contextPage() -> NSView {
-        page([
+        resume.string = defaults.string(forKey: "resume") ?? ""
+        return page([
+            section("Résumé"),
+            label("Paste a résumé here. In a short field labeled Institution, School, Employer, or a similar fact, Ghost Writer offers the matching line from it. The text stays on this Mac. The model sees the first 1,800 characters.", size: 11, color: .secondaryLabelColor),
+            textBox(resume, height: 140),
+            label("A short answer you finish in a field is remembered with the app, the window, and the text beside it, and offered again when a field asks for the same kind of fact.", size: 11, color: .secondaryLabelColor),
             section("Screen Context"),
             toggleRow("Use text in the window for context", "Ghost Writer reads other text visible in the window (through Accessibility, no screen recording needed) to understand what you're replying to. Processed locally and never stored or sent anywhere.", key: "screenAware", def: true),
             toggleRow("Use text from my other open windows", "Also read text from the other windows visible on your screen (a chat you're replying to, an email, a document) so suggestions fit what you're working on. Read through Accessibility, processed locally by your own model, never stored or sent anywhere. Password managers and apps where recording is off are skipped.", key: "otherWindows", def: true),
-            toggleRow("Read the screen", "Ghost Writer takes a picture of the screen when you start typing after a pause, scroll or switch apps, and reads its text on this Mac. When you retype a sentence that is on screen, it offers the rest of it. Pictures are never saved or sent anywhere. Password managers and apps where recording is off are left out. Needs Screen Recording permission (System Settings, Privacy & Security), then quit and reopen Ghost Writer.", key: "screenOCR", def: true),
+            toggleRow("Read the screen", "Ghost Writer reads the text around the field when it is about to suggest, and takes a wider picture when you start typing after a pause, scroll or switch apps. It reads that text on this Mac. When you retype a sentence that is on screen, it offers the rest of it. Pictures are never saved or sent anywhere. Password managers and apps where recording is off are left out. Needs Screen Recording permission (System Settings, Privacy & Security), then quit and reopen Ghost Writer.", key: "screenOCR", def: true),
             section("Clipboard Settings"),
             toggleRow("Use clipboard for context", "Ghost Writer reads your clipboard when it suggests completions, to understand what you're working with. Processed locally, never stored or sent anywhere.", key: "clipboard", def: false),
         ])
@@ -821,7 +839,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
                      items: WritingStyle.allCases.map { $0.title }, selected: WritingStyle.allCases.firstIndex(of: .current) ?? 0) {
                 defaults.set(WritingStyle.allCases[$0].rawValue, forKey: "style")
             },
-            popupRow("How readily to suggest", "Whether to wait until the model is fairly sure of the next word, or offer a guess as often as possible. Needs a recent version of Ollama.",
+            popupRow("How readily to suggest", "Whether to wait until the model is fairly sure of the next word, or offer a guess as often as possible.",
                      items: Eagerness.allCases.map { $0.title }, selected: Eagerness.allCases.firstIndex(of: .current) ?? 1) {
                 defaults.set(Eagerness.allCases[$0].rawValue, forKey: "eagerness")
             },
@@ -931,7 +949,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
             sliderRow("Delay before showing synonyms", "How long a selection has to stay unchanged before Ghost Writer looks up synonyms.", key: "synDelay", def: 1.5, min: 0.5, max: 4, valueLabel: synDelayVal) { String(format: "%.1f s", $0) },
             row("Look up synonyms with shortcut", "Optionally press this while a word is selected to show synonyms immediately.", ShortcutRecorder(id: "synonyms")),
             section("Sync between Macs"),
-            label("Pick a folder both Macs can see (for example inside iCloud Drive) and use the same passphrase on each. Your learned writing is encrypted before it is written there. Only learned sentences sync, not settings.", size: 11, color: .secondaryLabelColor),
+            label("Pick a folder both Macs can see (for example inside iCloud Drive) and use the same passphrase on each. Learned sentences and short answers are encrypted before they are written there. Settings stay on this Mac.", size: 11, color: .secondaryLabelColor),
             row("Shared folder", nil, folder),
             row("Passphrase", nil, passphrase),
             button("Sync now") { [weak self] in self?.syncNow() },
@@ -997,7 +1015,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
             label("Ghost Writer \(v)", size: 20, weight: .semibold),
             label("Free, local, system-wide AI autocomplete for macOS. Ghost Writer is an independent app made for personal use. It isn't affiliated with any other autocomplete product.", size: 12, color: .secondaryLabelColor),
             section("Privacy"),
-            label("Suggestions come from an Ollama model running on this Mac. Ghost Writer has no accounts, no telemetry and no servers. What you write, what you accept and your statistics stay in ~/Library/Application Support/Ghosty. Sync between Macs is optional, end-to-end encrypted with your passphrase, and goes only to a folder you choose.", size: 12),
+            label("Suggestions come from a model Ghost Writer runs on this Mac. Ghost Writer has no accounts, no telemetry and no servers. What you write, what you accept and your statistics stay in ~/Library/Application Support/Ghosty. Sync between Macs is optional, end-to-end encrypted with your passphrase, and goes only to a folder you choose.", size: 12),
             button("Reveal data folder") { NSWorkspace.shared.open(Paths.dir) },
         ])
     }
@@ -1165,19 +1183,41 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
     func windowWillClose(_ notification: Notification) { saveTexts() }
 
     func updateLabels() {
-        statsLabel.stringValue = "Learned so far: \(voice.entries.count) sentences · \(stats.total) words completed"
+        statsLabel.stringValue = "Learned so far: \(voice.entries.count) sentences · \(facts.entries.count) short answers · \(stats.total) words completed"
     }
 
     func saveTexts() {
         defaults.set(instructions.string, forKey: "instructions")
+        // The text view is empty until the Context page is built. Saving before that would wipe a résumé.
+        if pageViews["Context"] != nil { defaults.set(resume.string, forKey: "resume") }
         saveAppInstruction()
     }
 
     // MARK: actions
 
+    func fillCatalog(installed names: [String]) {
+        let gb = ModelCatalog.memoryGB()
+        let selected = (catalog.selectedItem?.representedObject as? String) ?? modelName()
+        fillingCatalog = true
+        defer { fillingCatalog = false }
+        catalog.removeAllItems()
+        for m in ModelCatalog.all {
+            catalog.addItem(withTitle: ModelCatalog.title(m, memoryGB: gb, installed: ModelCatalog.isInstalled(names, tag: m.tag)))
+            catalog.lastItem?.representedObject = m.tag
+        }
+        if ModelCatalog.model(tag: selected) == nil, !selected.isEmpty {
+            catalog.addItem(withTitle: selected)
+            catalog.lastItem?.representedObject = selected
+        }
+        if let i = catalog.itemArray.firstIndex(where: { ($0.representedObject as? String) == selected }) {
+            catalog.selectItem(at: i)
+        }
+    }
+
     func loadModels() {
-        status.stringValue = "Checking Ollama…"
-        let base = (url.stringValue.isEmpty ? setting("GHOSTY_URL", "http://localhost:11434") : url.stringValue)
+        status.stringValue = "Checking the model server…"
+        let typed = url.stringValue.trimmingCharacters(in: .whitespaces)
+        let base = typed.isEmpty ? modelURL() : typed
         guard let u = URL(string: base + "/api/tags") else { status.stringValue = "Invalid URL"; return }
         URLSession.shared.dataTask(with: u) { [weak self] data, _, _ in
             let names = ((try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String: Any])?["models"] as? [[String: Any]])?
@@ -1186,31 +1226,45 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
                 guard let self else { return }
                 if let names {
                     self.installed = names
-                    self.model.removeAllItems()
-                    self.model.addItems(withObjectValues: names)
-                    self.status.stringValue = "Connected. \(names.count) model(s) installed."
+                    self.fillCatalog(installed: names)
+                    self.status.stringValue = "Connected. \(names.count) model(s) on this Mac."
+                    let choices = ModelCatalog.all.map { $0.tag } + names
                     let cur = setting("batteryModel", "")
                     self.batteryModel.removeAllItems()
                     self.batteryModel.addItem(withTitle: "Same as usual")
-                    self.batteryModel.addItems(withTitles: names)
+                    self.batteryModel.addItems(withTitles: choices)
                     if !cur.isEmpty { self.batteryModel.selectItem(withTitle: cur) }
                     let gm = setting("goalModel", "")
                     self.goalModelPop.removeAllItems()
                     self.goalModelPop.addItem(withTitle: "Same as usual")
-                    self.goalModelPop.addItems(withTitles: names)
+                    self.goalModelPop.addItems(withTitles: choices)
                     if !gm.isEmpty { self.goalModelPop.selectItem(withTitle: gm) }
                 } else {
-                    self.status.stringValue = "Can't reach Ollama. Is it running?"
+                    self.fillCatalog(installed: [])
+                    self.status.stringValue = "Can't reach the model server."
                 }
             }
         }.resume()
     }
 
+    func downloadSelected() {
+        let tag = catalog.selectedItem?.representedObject as? String ?? modelName()
+        defaults.set(tag, forKey: "GHOSTY_MODEL")
+        defaults.set(true, forKey: "catalogPicked")
+        downloadTag(tag)
+    }
+
     func installModel() {
         let name = installField.stringValue.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return }
+        defaults.set(name, forKey: "GHOSTY_MODEL")
+        defaults.set(true, forKey: "catalogPicked")
+        downloadTag(name)
+    }
+
+    func downloadTag(_ name: String) {
         status.stringValue = "Downloading \(name)… this can take a few minutes."
-        LLM.pull(model: name, baseURL: setting("GHOSTY_URL", "http://localhost:11434")) { [weak self] ok in
+        LLM.pull(model: name, baseURL: modelURL()) { [weak self] ok in
             DispatchQueue.main.async {
                 self?.status.stringValue = ok ? "Installed \(name)." : "Couldn't download \(name)."
                 if ok { self?.loadModels() }
@@ -1230,10 +1284,10 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
     func deleteLearned() {
         let alert = NSAlert()
         alert.messageText = "Delete everything Ghost Writer learned?"
-        alert.informativeText = "This removes \(voice.entries.count) saved sentences from this Mac. Synced copies on other Macs come back on the next sync unless you delete them there too."
+        alert.informativeText = "This removes \(voice.entries.count) saved sentences and \(facts.entries.count) short answers from this Mac. Copies in a sync folder come back on the next sync unless you delete them there too."
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { voice.deleteAll(); updateLabels() }
+        if alert.runModal() == .alertFirstButtonReturn { voice.deleteAll(); facts.deleteAll(); updateLabels() }
     }
 
     func chooseFolder() {
@@ -1258,7 +1312,7 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
             guard let self else { return }
             let msg: String
             do {
-                let n = try Sync.syncNow(store: self.voice, folder: URL(fileURLWithPath: path), passphrase: pass)
+                let n = try Sync.syncNow(store: self.voice, folder: URL(fileURLWithPath: path), passphrase: pass, facts: self.facts)
                 msg = "Synced. \(n) new sentence(s) from the other Mac."
             } catch SyncError.badPassphrase { msg = "Wrong passphrase for that folder's data." }
             catch { msg = "Sync failed: \(error)" }
@@ -1269,14 +1323,13 @@ final class SettingsController: NSObject, NSWindowDelegate, NSComboBoxDelegate, 
     // MARK: delegates
 
     func comboBoxSelectionDidChange(_ notification: Notification) {
-        if let m = model.objectValueOfSelectedItem as? String { defaults.set(m, forKey: "GHOSTY_MODEL") }
+        if let m = model.objectValueOfSelectedItem as? String { defaults.set(m, forKey: "GHOSTY_MODEL"); defaults.set(true, forKey: "catalogPicked") }
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
-        let m = model.stringValue.trimmingCharacters(in: .whitespaces)
         let u = url.stringValue.trimmingCharacters(in: .whitespaces)
-        if !m.isEmpty { defaults.set(m, forKey: "GHOSTY_MODEL") }
-        if !u.isEmpty { defaults.set(u, forKey: "GHOSTY_URL") }
+        if u.isEmpty || u == ModelHome.managed { defaults.removeObject(forKey: "GHOSTY_URL") }
+        else { defaults.set(u, forKey: "GHOSTY_URL") }
         if !passphrase.stringValue.isEmpty { Keychain.set(passphrase.stringValue, account: "sync") }
     }
 

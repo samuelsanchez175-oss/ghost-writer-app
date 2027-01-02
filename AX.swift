@@ -15,6 +15,7 @@ struct FieldContext {
     let caretRect: CGRect     // AX coordinates (top-left origin)
     var caretIndex: Int = 0   // UTF-16 offset of the caret in the whole field
     var estimated = false     // the app did not say where the caret is, so `caretRect` is a guess
+    var label = ""            // accessible name: description, linked label, or placeholder
 
     var windowTitle: String {
         guard let w = axAttr(element, kAXWindowAttribute as String) else { return "" }
@@ -58,7 +59,11 @@ func collectText(_ root: AXUIElement, skip: AXUIElement?, budget: Int, maxNodes:
         }
     }
     walk(root, 0)
-    return ScreenLines.clean(out, draft: "", maxChars: budget)
+    let body = ScreenLines.clean(out, draft: "", maxChars: budget)
+    let labels = ScreenLines.labels(out)
+    if labels.isEmpty { return body }
+    if body.isEmpty { return labels }
+    return labels + "\n" + body
 }
 
 /// Every paragraph of text in a window, joined across links and bold runs. Goes deep, because web pages nest far down,
@@ -286,7 +291,69 @@ func readCaret(allowMidLine: Bool) -> FieldContext? {
     if found == nil, let fr = focusedFieldFrame() { found = CGRect(x: fr.minX + 6, y: fr.minY + 4, width: 0, height: 16); estimated = true }
     guard var rect = found else { return nil }
     if caret == 0 { rect.size.width = 0 }
-    return FieldContext(element: el, prefix: prefix, suffix: suffix, caretRect: rect, caretIndex: caret, estimated: estimated)
+    return FieldContext(element: el, prefix: prefix, suffix: suffix, caretRect: rect, caretIndex: caret, estimated: estimated, label: fieldLabel(el, value: text))
+}
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    guard let pv = axAttr(el, kAXPositionAttribute as String), let sv = axAttr(el, kAXSizeAttribute as String) else { return nil }
+    var pt = CGPoint.zero, sz = CGSize.zero
+    guard AXValueGetValue(pv as! AXValue, .cgPoint, &pt), AXValueGetValue(sv as! AXValue, .cgSize, &sz), sz.width > 1, sz.height > 1 else { return nil }
+    return CGRect(origin: pt, size: sz)
+}
+
+/// The name of the control, not its current text. Chrome puts a <label> in AXDescription.
+func fieldLabel(_ el: AXUIElement, value: String) -> String {
+    let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    func clean(_ raw: String?) -> String? {
+        guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), t.count > 1, t.count <= 80, t != value else { return nil }
+        return t
+    }
+    if let s = clean(axAttr(el, kAXDescriptionAttribute as String) as? String) { return s }
+    if let titleEl = axAttr(el, kAXTitleUIElementAttribute as String) {
+        let e = titleEl as! AXUIElement
+        if let s = clean(axAttr(e, kAXValueAttribute as String) as? String) { return s }
+    }
+    if let s = clean(axAttr(el, "AXPlaceholderValue") as? String) { return s }
+    if let s = clean(axAttr(el, kAXTitleAttribute as String) as? String) { return s }
+    return ""
+}
+
+/// Short static text just above or to the left of the field. shortcut: climbs four parents and reads 250 nodes, so a label further out in the page is missed.
+func nearbyLabels(_ el: AXUIElement) -> [String] {
+    guard let field = axFrame(el) else { return [] }
+    var root = el
+    for _ in 0..<4 {
+        guard let p = axAttr(root, kAXParentAttribute as String) else { break }
+        root = p as! AXUIElement
+    }
+    var found: [(CGRect, String)] = []
+    var seen = 0
+    func consider(_ node: AXUIElement) {
+        if CFEqual(node, el) { return }
+        guard axAttr(node, kAXRoleAttribute as String) as? String == "AXStaticText",
+              let raw = axAttr(node, kAXValueAttribute as String) as? String else { return }
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count > 1, t.count <= 60, let r = axFrame(node), axNear(r, field) else { return }
+        found.append((r, t))
+    }
+    func walk(_ node: AXUIElement, _ depth: Int) {
+        guard depth < 8, seen < 250 else { return }
+        seen += 1
+        consider(node)
+        guard depth < 7, let kids = axAttr(node, kAXChildrenAttribute as String) as? [AXUIElement] else { return }
+        for k in kids { walk(k, depth + 1) }
+    }
+    walk(root, 0)
+    return found.sorted { $0.0.minY < $1.0.minY }.map { $0.1 }
+}
+
+/// AX coordinates, top-left origin. A label sits just above the box or on its left.
+func axNear(_ line: CGRect, _ field: CGRect) -> Bool {
+    let above = line.maxY <= field.minY + 6 && field.minY - line.maxY < 520
+        && line.midX > field.minX - 160 && line.midX < field.maxX + 160
+    let left = line.maxX <= field.minX + 6 && field.minX - line.maxX < 360
+        && line.midY > field.minY - 24 && line.midY < field.maxY + 24
+    return above || left
 }
 
 struct SelectionContext {

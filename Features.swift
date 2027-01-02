@@ -291,8 +291,13 @@ enum AppPrefs {
     static let builtinOff: [String: String] = [
         "com.apple.Passwords": "Passwords", "com.apple.keychainaccess": "Keychain Access", "com.apple.finder": "Finder",
         "com.apple.dt.Xcode": "Xcode", "com.apple.iCal": "Calendar", "com.apple.Preview": "Preview",
+        "com.1password.1password": "1Password", "com.agilebits.onepassword7": "1Password 7",
+        "com.bitwarden.desktop": "Bitwarden",
     ]
-    static let builtinNoRecord: Set<String> = ["com.apple.Passwords", "com.apple.keychainaccess", "com.apple.systempreferences"]
+    static let builtinNoRecord: Set<String> = [
+        "com.apple.Passwords", "com.apple.keychainaccess", "com.apple.systempreferences",
+        "com.1password.1password", "com.agilebits.onepassword7", "com.bitwarden.desktop",
+    ]
 
     static var all: [String: [String: String]] {
         get { defaults.dictionary(forKey: key) as? [String: [String: String]] ?? [:] }
