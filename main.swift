@@ -236,16 +236,24 @@ final class Controller: NSObject, NSMenuDelegate {
     let overlay = Overlay()
     let accessory = AccessoryButton()
     let voice = VoiceStore(dir: Paths.dir)
+    // Reading the facts key can sit on a keychain password dialog. The menu item has to exist before that.
+    lazy var facts = FactStore(dir: Paths.dir)
     let stats = Stats(dir: Paths.dir)
     var task: URLSessionDataTask?
     var generation = 0
     var suggestion: Suggestion?
     var live: LiveSuggestion?     // the model's suggestion, possibly still being written
     var liveID = 0
+    var completionCache = CompletionCache()
+    var cacheAsk: CompletionCache.Ask?
     let otherWindows = OtherWindows()
     let screenReader = ScreenReader()
     var askedForScreen = false
     var startedOllama = false
+    var fetchingModel = false
+    var fetchAttempts = 0
+    var warmed = false
+    var modelChecks = 0
     var askedModelAt: Date?       // set until the model's first words arrive
     let screenQueue = DispatchQueue(label: "ghosty.screen-text", qos: .userInitiated)
     var awaitingShow = false      // the rest of a suggestion is about to be redrawn, so keys already act on it
@@ -273,7 +281,7 @@ final class Controller: NSObject, NSMenuDelegate {
     var appItem: NSMenuItem!
     var disabledMenuItem: NSMenuItem!
     var statsItem: NSMenuItem!
-    lazy var settingsWindow = SettingsController(voice: voice, stats: stats)
+    lazy var settingsWindow = SettingsController(voice: voice, stats: stats, facts: facts)
     var lastOtherApp: NSRunningApplication?
     var syncTimer: Timer?
 
@@ -281,9 +289,13 @@ final class Controller: NSObject, NSMenuDelegate {
     var acceptedBuffer = ""
     var acceptedPrefix = ""
     var suggestionPrefix = ""
+    var suggestionLabel = ""
+    var suggestionWindow = ""
+    var suggestionNearby = ""
     var suggestionApp = ""
     var suggestionAppID = ""
     var suggestionDomain: String?
+    var factWork: DispatchWorkItem?
     var lastUnreadable = ""
     struct EarlierTypo { let location: Int; let length: Int; let replacement: String; let rect: CGRect }
     var earlier: [EarlierTypo] = []
@@ -295,11 +307,10 @@ final class Controller: NSObject, NSMenuDelegate {
 
     func start() {
         AppNames.migrateLegacy()
+        adoptCatalog()
         // Never wait long on an app that is slow to answer Accessibility questions.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
-        // Load the model now so the first suggestion is not the slow one.
-        LLM.generate(model: setting("GHOSTY_MODEL", "qwen2.5:3b"), baseURL: setting("GHOSTY_URL", "http://localhost:11434"),
-                     prompt: "Hi", stops: [], numPredict: 1, temperature: 0, timeout: 60) { _ in }
+        ModelRunner.start()
         setupMenu()
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(opts)
@@ -342,7 +353,7 @@ final class Controller: NSObject, NSMenuDelegate {
         DispatchQueue.global().async { [weak self] in
             guard let self else { return }
             do {
-                let n = try Sync.syncNow(store: self.voice, folder: URL(fileURLWithPath: path), passphrase: pass)
+                let n = try Sync.syncNow(store: self.voice, folder: URL(fileURLWithPath: path), passphrase: pass, facts: self.facts)
                 NSLog("Ghost Writer: sync ok (%d new)", n)
             } catch { NSLog("Ghost Writer: sync failed: %@", "\(error)") }
         }
@@ -354,16 +365,23 @@ final class Controller: NSObject, NSMenuDelegate {
         flag("busyBackoff", true) && loadGate.update(load: LoadGate.currentLoad, cores: ProcessInfo.processInfo.activeProcessorCount)
     }
 
+    /// scaleNone left this item at zero width once the count lived inside the image.
+    func showMenuImage(_ image: NSImage) {
+        statusItem.length = image.size.width
+        statusItem.button?.image = image
+    }
+
     /// The fluffy speech bubble, sized for the menu bar, with its eyes open and shut.
     lazy var menuMascot: NSImage? = mascotFrame("menubar")
     lazy var menuMascotBlink: NSImage? = mascotFrame("menubar-blink")
+    var showingMascot = false
+    var menuBlinking = false
 
     func mascotFrame(_ name: String) -> NSImage? {
         guard let art = Bundle.main.url(forResource: name, withExtension: "png").flatMap({ NSImage(contentsOf: $0) }) else { return nil }
-        // Slightly smaller than the canvas and sitting at its bottom, so it lines up with the digits rather than riding high.
         let size = NSSize(width: art.size.width / art.size.height * 16, height: 16)
-        let img = NSImage(size: NSSize(width: size.width, height: 18), flipped: false) { _ in
-            art.draw(in: NSRect(origin: .zero, size: size))
+        let img = NSImage(size: size, flipped: false) { rect in
+            art.draw(in: rect)
             return true
         }
         img.accessibilityDescription = "Ghost Writer"
@@ -374,11 +392,13 @@ final class Controller: NSObject, NSMenuDelegate {
     func scheduleBlink() {
         DispatchQueue.main.asyncAfter(deadline: .now() + .random(in: 3...8)) { [weak self] in
             guard let self else { return }
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-               let open = self.menuMascot, let shut = self.menuMascotBlink, self.statusItem.button?.image === open {
-                self.statusItem.button?.image = shut
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, self.showingMascot, let shut = self.menuMascotBlink {
+                self.menuBlinking = true
+                self.showMenuImage(MenuPlatter.image(icon: shut, count: WordCount.short(self.stats.total)))
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
-                    if self?.statusItem.button?.image === shut { self?.statusItem.button?.image = open }
+                    guard let self, self.menuBlinking else { return }
+                    self.menuBlinking = false
+                    self.refreshStatus()
                 }
             }
             self.scheduleBlink()
@@ -390,56 +410,90 @@ final class Controller: NSObject, NSMenuDelegate {
         let health = Health.of(enabled: enabled, permitted: Live.tapOK && AXIsProcessTrusted(), busy: isBusy,
                                modelReachable: modelReachable, missingModel: missingModel,
                                unreadableApp: !front.id.isEmpty && lastUnreadable == front.id ? front.name : nil)
-        // The mascot while all is well; a plain symbol when something needs saying.
+        // The mascot while all is well; a plain symbol when something needs saying. Both sit on the dark capsule.
+        let count = WordCount.short(stats.total)
+        showingMascot = false
         if health.showsMascot, let mascot = menuMascot {
-            statusItem.button?.image = mascot
-        } else {
-            let img = NSImage(systemSymbolName: health.symbol, accessibilityDescription: "Ghost Writer: \(health.message)")
-            img?.isTemplate = true
-            statusItem.button?.image = img
+            showingMascot = true
+            showMenuImage(MenuPlatter.image(icon: mascot, count: count))
+        } else if let symbol = MenuPlatter.symbol(health.symbol) {
+            showMenuImage(MenuPlatter.image(icon: symbol, count: count))
         }
-        statusItem.button?.title = "\u{2002}" + WordCount.short(stats.total)   // a little air after the icon
+        statusItem.button?.title = ""
         statusItem.button?.toolTip = "Ghost Writer: \(health.message)"
-        statusLine?.title = health.message
+        if fetchingModel {
+            let name = ModelCatalog.model(tag: modelName())?.name ?? modelName()
+            statusLine?.title = "Downloading \(name)…"
+        } else {
+            statusLine?.title = health.message
+        }
     }
 
-    /// Asks Ollama which models it has, so a stopped server or a missing model shows up instead of silence.
+    /// The old default was whatever Ollama happened to have. The catalog pick replaces that once.
+    func adoptCatalog() {
+        if defaults.bool(forKey: "catalogPicked") { return }
+        let saved = defaults.string(forKey: "GHOSTY_MODEL")
+        if saved == nil || saved == "qwen2.5:3b" {
+            defaults.set(ModelCatalog.recommended(memoryGB: ModelCatalog.memoryGB()), forKey: "GHOSTY_MODEL")
+        }
+        if let u = defaults.string(forKey: "GHOSTY_URL"),
+           ModelHome.baseURL(env: [:], saved: u) == ModelHome.managed {
+            defaults.removeObject(forKey: "GHOSTY_URL")
+        }
+        defaults.set(true, forKey: "catalogPicked")
+    }
+
+    /// Asks the packaged server which models it has. A missing model that fits this Mac is downloaded.
     func checkModel() {
-        guard let url = URL(string: setting("GHOSTY_URL", "http://localhost:11434") + "/api/tags") else { return }
+        guard let url = URL(string: modelURL() + "/api/tags") else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 5
-        let wanted = setting("GHOSTY_MODEL", "qwen2.5:3b")
+        let wanted = modelName()
         URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
             let list = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["models"] as? [[String: Any]]
             let names = list?.compactMap { $0["name"] as? String }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.modelReachable = err == nil && names != nil
-                if !self.modelReachable { self.startOllama() }
-                self.missingModel = names.map { !$0.contains(wanted) && !$0.contains(wanted + ":latest") } == true ? wanted : nil
+                if !self.modelReachable {
+                    ModelRunner.start()
+                    self.modelChecks += 1
+                    if self.modelChecks < 8 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.checkModel() }
+                    }
+                    self.missingModel = wanted
+                    self.refreshStatus()
+                    return
+                }
+                let have = names.map { ModelCatalog.isInstalled($0, tag: wanted) } ?? false
+                self.missingModel = have ? nil : wanted
                 self.refreshStatus()
+                if have, !self.warmed {
+                    self.warmed = true
+                    LLM.generate(model: wanted, baseURL: modelURL(), prompt: "Hi", stops: [], numPredict: 1, temperature: 0, timeout: 120) { _ in }
+                }
+                let gb = ModelCatalog.memoryGB()
+                if !have, !self.fetchingModel, self.fetchAttempts < 2, ModelCatalog.shouldFetch(wanted, memoryGB: gb) {
+                    self.fetchingModel = true
+                    self.fetchAttempts += 1
+                    self.statusLine?.title = "Downloading \(ModelCatalog.model(tag: wanted)?.name ?? wanted)…"
+                    LLM.pull(model: wanted, baseURL: modelURL()) { [weak self] ok in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.fetchingModel = false
+                            if ok { self.warmed = false }
+                            self.checkModel()
+                        }
+                    }
+                }
             }
         }.resume()
     }
 
-    /// Without Ollama there are no sentence suggestions at all, so open it when it isn't running. Once per launch, so
-    /// quitting it on purpose sticks.
-    func startOllama() {
-        guard enabled, !startedOllama, let host = URL(string: setting("GHOSTY_URL", "http://localhost:11434"))?.host,
-              ["localhost", "127.0.0.1", "::1"].contains(host),
-              let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.electron.ollama") else { return }
-        startedOllama = true
-        Diag.write("Ollama isn't answering; opening it")
-        let quietly = NSWorkspace.OpenConfiguration()
-        quietly.activates = false
-        NSWorkspace.shared.openApplication(at: app, configuration: quietly)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.checkModel() }
-    }
-
     func setupMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.imagePosition = .imageLeading
-        statusItem.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        statusItem.button?.imagePosition = .imageOnly
+        statusItem.button?.imageScaling = .scaleProportionallyDown
         let menu = NSMenu()
         statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         menu.addItem(statusLine)
@@ -803,7 +857,32 @@ final class Controller: NSObject, NSMenuDelegate {
         voice.record(s + ".", app: name)
     }
 
+    /// A short answer counts once the caret has sat at the end of it.
+    func considerFact(_ ctx: FieldContext, appID: String, appName: String, domain: String?) {
+        factWork?.cancel()
+        guard ctx.suffix.isEmpty else { return }
+        let text = ctx.prefix, label = ctx.label, window = ctx.windowTitle
+        guard FactStore.worthSaving(text, label: label) else { return }
+        guard flag("learn", true), AppPrefs.recording(app: appID, domain: domain, global: true) else { return }
+        let site = (domain?.isEmpty == false ? domain! : appID)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.frontApp().id == appID else { return }
+            guard let now = readCaret(allowMidLine: true), now.suffix.isEmpty, now.prefix == text else { return }
+            let around = ScreenLines.labels(nearbyLabels(now.element), skipping: now.label)
+            self.facts.record(text, label: now.label.isEmpty ? label : now.label, domain: site, app: appName, window: now.windowTitle.isEmpty ? window : now.windowTitle, nearby: around)
+        }
+        factWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    func rememberFact(_ text: String, label: String, domain: String?, appID: String) {
+        guard flag("learn", true), AppPrefs.recording(app: appID, domain: domain, global: true) else { return }
+        let site = (domain?.isEmpty == false ? domain! : appID)
+        facts.record(text, label: label, domain: site, app: suggestionApp, window: suggestionWindow, nearby: suggestionNearby)
+    }
+
     func schedule() {
+        factWork?.cancel()
         if let p = pausedUntil, p > Date() { return }
         if Power.onBattery && flag("batteryOnDemand", false) { return }
         let gen = generation
@@ -902,6 +981,7 @@ final class Controller: NSObject, NSMenuDelegate {
         let busy = isBusy && !force
         if !busy, flag("accessory", true), let f = focusedFieldFrame() { accessory.show(fieldFrame: f) }
         recordTyped(ctx.prefix, appID: app.id, name: app.name, domain: domain)
+        considerFact(ctx, appID: app.id, appName: app.name, domain: domain)
         if !busy, appFlag(app.id, domain, "autocorrect", global: flag("autocorrect", true)) { refreshEarlierMarks(ctx, known: voice.knownWords) } else { earlier = []; marksVisible = false }
         if !appFlag(app.id, domain, "midline", global: flag("midline", true)), !ctx.suffix.isEmpty { return }
 
@@ -924,25 +1004,45 @@ final class Controller: NSObject, NSMenuDelegate {
             show(s, ctx, style: ctx.suffix.isEmpty ? .inline : .pill)
             return
         }
-        guard ctx.prefix.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3 else { return }
+        let site = (domain?.isEmpty == false ? domain! : app.id)
+        let resumeSaved = !(defaults.string(forKey: "resume") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let factsSaved = !facts.lines(domain: site, label: ctx.label).isEmpty
+        let singleLine = focusedFieldFrame().map { $0.height < 72 } ?? false
+        guard FieldFacts.shouldLook(typed: ctx.prefix, label: ctx.label, singleLine: singleLine, resumeSaved: resumeSaved, factsSaved: factsSaved) else { return }
 
         // A swamped Mac gets no model calls or screen reading: they would only add to it and arrive too late.
         if busy { return }
         // Reading the window can be slow and would hold up the keyboard here, so it happens in the background.
         let wantScreen = flag("screenAware", true)
+        let caret = ctx.caretRect
         screenQueue.async { [weak self] in
             let screen = wantScreen ? ctx.screenText() : ""
-            DispatchQueue.main.async { self?.askModel(gen, app: app, domain: domain, ctx: ctx, screen: screen) }
+            let beside = nearbyLabels(ctx.element)
+            DispatchQueue.main.async {
+                guard let self, gen == self.generation else { return }
+                self.screenReader.freshLabels(caret: caret, field: focusedFieldFrame()) { extra in
+                    guard gen == self.generation else { return }
+                    self.askModel(gen, app: app, domain: domain, ctx: ctx, screen: screen, beside: beside + extra)
+                }
+            }
         }
     }
 
-    func askModel(_ gen: Int, app: (name: String, id: String), domain: String?, ctx: FieldContext, screen: String, leaveOut: [String] = []) {
+    func askModel(_ gen: Int, app: (name: String, id: String), domain: String?, ctx: FieldContext, screen: String, beside: [String] = [], leaveOut: [String] = []) {
         guard gen == generation else { return }
         var pc = PromptContext(prefix: ctx.prefix, suffix: ctx.suffix)
         pc.leaveOut = leaveOut
         pc.appName = app.name
         pc.windowTitle = ctx.windowTitle
+        pc.fieldLabel = ctx.label
+        pc.nearby = ScreenLines.labels(screenReader.labels(caret: ctx.caretRect, field: focusedFieldFrame()) + beside, skipping: ctx.label)
         pc.screenText = withScreenReading(screen, ctx: ctx)
+        pc.resume = defaults.string(forKey: "resume") ?? ""
+        let site = (domain?.isEmpty == false ? domain! : app.id)
+        pc.facts = facts.lines(domain: site, label: ctx.label).joined(separator: "\n")
+        suggestionNearby = pc.nearby
+        suggestionWindow = ctx.windowTitle
+        if ctx.prefix.trimmingCharacters(in: .whitespacesAndNewlines).count < 3, !FieldFacts.filling(pc) { return }
         if flag("otherWindows", true) {
             pc.otherWindows = Relevance.filter(otherWindows.text(frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0), draft: ctx.prefix)
         }
@@ -958,22 +1058,35 @@ final class Controller: NSObject, NSMenuDelegate {
         pc.recent = voice.latest(level * (pc.style == .mine ? 4 : 1), before: ctx.prefix, maxAgeDays: dbl("memoryDays", 7))
 
         let onBattery = Power.onBattery
-        var model = setting("GHOSTY_MODEL", "qwen2.5:3b")
+        var model = modelName()
         let small = setting("batteryModel", "")
         if onBattery, !small.isEmpty { model = small }
         let length = Power.length(base: Length.current, onBattery: onBattery, shorter: flag("batteryShorter", false))
+        let kind = FieldFacts.kind(pc)
+        let fieldKey = CompletionCache.fieldKey(pc.fieldLabel)
+        let pageKey = CompletionCache.pageKey(nearby: pc.nearby, screen: pc.screenText)
+        if let cached = completionCache.rest(model: model, field: fieldKey, page: pageKey, draft: ctx.prefix) {
+            task?.cancel()
+            live = nil
+            cacheAsk = nil
+            suggestionPrefix = ctx.prefix
+            show(Suggestion(kind: .completion, display: cached, insert: cached), ctx, style: ctx.suffix.isEmpty ? .inline : .pill)
+            return
+        }
         let p = Prompt.build(pc, model: model)
         task?.cancel()
-        live = LiveSuggestion(prefix: ctx.prefix, suffix: ctx.suffix, word: wordCompletion(ctx), wordOnly: length == .word)
+        live = LiveSuggestion(prefix: ctx.prefix, suffix: ctx.suffix, word: wordCompletion(ctx), wordOnly: kind == .value ? false : length == .word)
         live!.shown = pc.examples
         // If all it has is a copied sentence, ask once more without that sentence.
-        askAgain = leaveOut.isEmpty ? { [weak self] in self?.askModel(gen, app: app, domain: domain, ctx: ctx, screen: screen, leaveOut: $0) } : nil
+        askAgain = leaveOut.isEmpty ? { [weak self] in self?.askModel(gen, app: app, domain: domain, ctx: ctx, screen: screen, beside: beside, leaveOut: $0) } : nil
         liveID += 1
         let id = liveID
+        cacheAsk = CompletionCache.Ask(model: model, field: fieldKey, page: pageKey, draft: ctx.prefix)
         suggestionPrefix = ctx.prefix
         askedModelAt = Date()
-        task = LLM.stream(model: model, baseURL: setting("GHOSTY_URL", "http://localhost:11434"),
-                          prompt: p.prompt, stops: p.stops, numPredict: length.tokens,
+        let tokens = kind == .value ? max(length.tokens, Length.medium.tokens) : length.tokens
+        task = LLM.stream(model: model, baseURL: modelURL(),
+                          prompt: p.prompt, stops: p.stops, numPredict: tokens,
                           temperature: dbl("temperature", 0.2), least: Eagerness.current.least) { [weak self] raw, finished in
             DispatchQueue.main.async { self?.streamed(id, raw, finished) }
         }
@@ -989,6 +1102,10 @@ final class Controller: NSObject, NSMenuDelegate {
         guard id == liveID, live != nil, picker == nil else { return }
         modelAnswered()
         live!.update(raw: raw, finished: finished)
+        if finished, let ask = cacheAsk, !live!.rejected,
+           !live!.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            completionCache.store(model: ask.model, field: ask.field, page: ask.page, draft: ask.draft, completion: live!.text)
+        }
         if live!.rejected { task?.cancel(); live = nil; return }   // keep the dictionary's ending
         let rest = live!.remaining
         if rest.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -1060,10 +1177,10 @@ final class Controller: NSObject, NSMenuDelegate {
         pc.instructions = defaults.string(forKey: "instructions") ?? ""
         pc.language = Language.note()
         let goalModel = setting("goalModel", "")
-        let model = goalModel.isEmpty ? setting("GHOSTY_MODEL", "qwen2.5:3b") : goalModel
+        let model = goalModel.isEmpty ? modelName() : goalModel
         let p = Goal.prompt(pc, model: model)
         task?.cancel()
-        task = LLM.generate(model: model, baseURL: setting("GHOSTY_URL", "http://localhost:11434"), prompt: p.prompt, stops: p.stops,
+        task = LLM.generate(model: model, baseURL: modelURL(), prompt: p.prompt, stops: p.stops,
                             numPredict: 150, temperature: 0.5, timeout: 25) { [weak self] raw in
             DispatchQueue.main.async {
                 guard let self, gen == self.generation, let raw, let now = readCaret(allowMidLine: true), now.prefix == ctx.prefix else { return }
@@ -1098,6 +1215,8 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     func show(_ s: Suggestion, _ ctx: FieldContext, style: OverlayStyle) {
+        suggestionLabel = ctx.label
+        suggestionWindow = ctx.windowTitle
         suggestion = s
         awaitingShow = false
         Live.lastSuggestion = (s.kind == .typo ? "fix: " : "") + s.display; Live.lastSuggestionAt = Date()
@@ -1187,10 +1306,10 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     func requestPicker(word: String, before: String, after: String, rect: CGRect, synonyms: Bool, erase: Int, trailing: String, gen: Int) {
-        let model = setting("GHOSTY_MODEL", "qwen2.5:3b")
+        let model = modelName()
         let p = Alternatives.prompt(word: word, before: before, after: after, synonyms: synonyms, model: model)
         task?.cancel()
-        task = LLM.generate(model: model, baseURL: setting("GHOSTY_URL", "http://localhost:11434"), prompt: p.prompt, stops: p.stops,
+        task = LLM.generate(model: model, baseURL: modelURL(), prompt: p.prompt, stops: p.stops,
                             numPredict: 60, temperature: 0.3, timeout: 15) { [weak self] raw in
             DispatchQueue.main.async {
                 guard let self, gen == self.generation, let raw else { return }
@@ -1230,7 +1349,9 @@ final class Controller: NSObject, NSMenuDelegate {
         live?.take(shown: s.insert, rest: rest, typed: p.typed)
         acceptedBuffer += p.typed
         typeText(p.typed, erase: 0)
+        let full = suggestionPrefix + p.typed
         suggestionPrefix += p.typed
+        if !word { rememberFact(full, label: suggestionLabel, domain: suggestionDomain, appID: suggestionAppID) }
         if rest.trimmingCharacters(in: .whitespaces).isEmpty, live?.finished != false { finishSuggestion() }
         showRest(rest, after: 0.15)
     }
@@ -1260,7 +1381,7 @@ final class Controller: NSObject, NSMenuDelegate {
         }
         for _ in 0..<erase { post(key: CGKeyCode(backspaceKey), units: nil) }
         let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        if AppPrefs.get(id, "compat") == .on {
+        if AppPrefs.get(id, "compat") == .on || Insertion.usesPaste(s) {
             // Compatibility mode: paste instead of synthesising characters, for apps that ignore the latter.
             let pb = NSPasteboard.general
             let saved = pb.string(forType: .string)
@@ -1289,6 +1410,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.openSettings()
         return true
     }
+    func applicationWillTerminate(_ notification: Notification) { ModelRunner.stop() }
+}
+
+/// Starts the model server that ships with Ghost Writer. A custom URL is left to whoever runs it.
+enum ModelRunner {
+    private static var proc: Process?
+
+    static func runtimeBinary() -> URL? {
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("ollama-runtime/ollama")
+        if let bundled, FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
+        let installed = URL(fileURLWithPath: "/Applications/Ollama.app/Contents/Resources/ollama")
+        if FileManager.default.isExecutableFile(atPath: installed.path) { return installed }
+        return nil
+    }
+
+    static func start() {
+        guard ModelHome.manages(modelURL()) else { return }
+        if proc?.isRunning == true { return }
+        if reachable() { return }
+        // shortcut: the runner is the Ollama binary copied beside the app, so a Mac without Ollama.app still works
+        guard let bin = runtimeBinary() else { Diag.write("no model runner"); return }
+        let models = Paths.dir.appendingPathComponent("models")
+        try? FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = ["serve"]
+        p.currentDirectoryURL = bin.deletingLastPathComponent()
+        var env = ProcessInfo.processInfo.environment
+        env["OLLAMA_HOST"] = "http://127.0.0.1:\(ModelHome.port)"
+        env["OLLAMA_MODELS"] = models.path
+        env["OLLAMA_NOPRUNE"] = "1"
+        p.environment = env
+        let logURL = Paths.dir.appendingPathComponent("model.log")
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            _ = try? h.seekToEnd()
+            p.standardOutput = h
+            p.standardError = h
+        }
+        do {
+            try p.run()
+            proc = p
+            Diag.write("model server pid \(p.processIdentifier)")
+        } catch {
+            Diag.write("model server failed \(error.localizedDescription)")
+        }
+    }
+
+    static func stop() {
+        proc?.terminate()
+        proc = nil
+    }
+
+    private static func reachable() -> Bool {
+        guard let u = URL(string: modelURL() + "/api/version") else { return false }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 0.4
+        let sem = DispatchSemaphore(value: 0)
+        var up = false
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            up = (resp as? HTTPURLResponse)?.statusCode == 200
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 0.5)
+        return up
+    }
 }
 
 let app = NSApplication.shared
@@ -1296,7 +1483,7 @@ let app = NSApplication.shared
 /// `Ghost Writer --snapshot <dir>`: renders every settings page to PNG files (for visual checks) without touching the keyboard.
 func snapshotSettings(to dir: String) {
     app.setActivationPolicy(.accessory)
-    let s = SettingsController(voice: VoiceStore(dir: Paths.dir), stats: Stats(dir: Paths.dir))
+    let s = SettingsController(voice: VoiceStore(dir: Paths.dir), stats: Stats(dir: Paths.dir), facts: FactStore(dir: Paths.dir))
     s.window.setFrameOrigin(NSPoint(x: 100, y: 100))
     s.window.orderFront(nil)
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -1338,9 +1525,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--probe") {
     pc.otherWindows = Relevance.filter(otherWindowsText(frontPID: front?.processIdentifier ?? 0), draft: ctx.prefix)
     print("other windows context:\n" + pc.otherWindows.prefix(700))
     pc.language = Language.note()
-    let model = setting("GHOSTY_MODEL", "qwen2.5:3b")
+    let model = modelName()
     let p = Prompt.build(pc, model: model)
-    let raw = LLM.generateSync(model: model, baseURL: setting("GHOSTY_URL", "http://localhost:11434"), prompt: p.prompt, stops: p.stops, numPredict: 22) ?? ""
+    let raw = LLM.generateSync(model: model, baseURL: modelURL(), prompt: p.prompt, stops: p.stops, numPredict: 22) ?? ""
     print("suggestion:", Clean.completion(raw, prefix: ctx.prefix, suffix: ctx.suffix).debugDescription)
     if let f = focusedFieldFrame() { print("field frame:", f, "accessory spot free:", AccessoryButton.isFree(CGRect(x: f.maxX - 24, y: f.minY - 28, width: 24, height: 24))) }
     if let t = Typo.check(prefix: ctx.prefix, ignore: []) { print("typo fix:", t.word, "->", t.replacement) }

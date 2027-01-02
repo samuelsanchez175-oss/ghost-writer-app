@@ -12,6 +12,10 @@ let defaults = UserDefaults.standard
 func setting(_ key: String, _ fallback: String) -> String {
     ProcessInfo.processInfo.environment[key] ?? defaults.string(forKey: key) ?? fallback
 }
+func modelName() -> String { setting("GHOSTY_MODEL", ModelCatalog.defaultTag) }
+func modelURL() -> String {
+    ModelHome.baseURL(env: ProcessInfo.processInfo.environment, saved: defaults.string(forKey: "GHOSTY_URL"))
+}
 func dbl(_ key: String, _ fallback: Double) -> Double { defaults.object(forKey: key) as? Double ?? fallback }
 func flag(_ key: String, _ fallback: Bool) -> Bool { defaults.object(forKey: key) as? Bool ?? fallback }
 
@@ -47,6 +51,10 @@ struct PromptContext {
     var style = WritingStyle.mine
     var leaveOut: [String] = []  // example sentences the model copied last time
     var language = ""
+    var fieldLabel = ""        // accessible name of the focused control
+    var nearby = ""            // short labels sitting next to that control
+    var resume = ""            // the user's résumé, used when the label asks for a fact
+    var facts = ""             // short answers saved for this site or this label
 
     /// The sentences the model gets as the user's earlier messages.
     var examples: [String] { (style.samples + voiceExamples + recent).filter { !leaveOut.contains($0) } }
@@ -108,6 +116,21 @@ enum ChatTemplate {
 
 enum Prompt {
     static func system(_ c: PromptContext) -> String {
+        switch FieldFacts.kind(c) {
+        case .value:
+            return "You fill the focused form field. Output only its value: no sentence, no quotes, no explanation. Never repeat text that is already written."
+        case .field:
+            var s = "You write the text that belongs in the focused field. Continue from what is already written. Use the field's name and the text around it. "
+                + "Output only that continuation: no quotes, no explanation. Never repeat text that is already written."
+            if !c.language.isEmpty { s += " " + c.language }
+            let ins = c.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ins.isEmpty { s += "\nIMPORTANT RULE from the user: " + ins }
+            let app = c.appInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !app.isEmpty { s += "\nIMPORTANT RULE for this app or site: " + app }
+            return s
+        case .sentence:
+            break
+        }
         var s = "You are an inline autocomplete engine. The user is typing; continue their text exactly where it stops. "
             + "Output only the continuation: no quotes, no explanation, and never repeat text that is already written. "
             + "Keep it to one short line. Match the user's tone and wording."
@@ -126,6 +149,28 @@ enum Prompt {
         if !c.appName.isEmpty { where_ = "The user is writing in \(c.appName)" }
         if !c.windowTitle.isEmpty { where_ += (where_.isEmpty ? "Window: " : ", window “") + c.windowTitle + (where_.isEmpty ? "" : "”") }
         if !where_.isEmpty { parts.append(where_ + ".") }
+        let kind = FieldFacts.kind(c)
+        if kind == .value || kind == .field {
+            let label = c.fieldLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty { parts.append("The focused field is labeled “\(label)”.") }
+            if !c.nearby.isEmpty { parts.append("Short text next to this field:\n" + c.nearby) }
+            if !c.screenText.isEmpty { parts.append("Text around this field:\n" + c.screenText) }
+            if FieldFacts.includeFacts(c) {
+                let saved = c.facts.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !saved.isEmpty {
+                    parts.append("Short answers typed in fields before. Use one only when it answers this field:\n" + saved)
+                }
+                let resume = FieldFacts.clip(c.resume)
+                if !resume.isEmpty {
+                    parts.append("Résumé. Copy only the part that answers the field:\n" + resume)
+                }
+            }
+            if kind == .value { return parts }
+            if !c.otherWindows.isEmpty { parts.append("Text in the user's other open windows (background context only; use it to understand what they are working on, never copy it):\n" + c.otherWindows) }
+            if !c.clipboard.isEmpty { parts.append("Clipboard contents (may be relevant):\n" + c.clipboard) }
+            return parts
+        }
+        if !c.nearby.isEmpty { parts.append("Text around the caret:\n" + c.nearby) }
         if !c.screenText.isEmpty { parts.append("Other text visible on screen (context only):\n" + c.screenText) }
         if !c.otherWindows.isEmpty { parts.append("Text in the user's other open windows (background context only; use it to understand what they are working on, never copy it):\n" + c.otherWindows) }
         if !c.clipboard.isEmpty { parts.append("Clipboard contents (may be relevant):\n" + c.clipboard) }
@@ -133,6 +178,21 @@ enum Prompt {
     }
 
     static func user(_ c: PromptContext) -> String {
+        let kind = FieldFacts.kind(c)
+        if kind == .value || kind == .field {
+            var parts = background(c)
+            if !c.vocabulary.isEmpty { parts.append("Names and terms the user uses: " + c.vocabulary.joined(separator: ", ")) }
+            if kind == .field, !c.voiceExamples.isEmpty {
+                parts.append("Examples of how the user writes:\n" + c.voiceExamples.map { "- " + $0 }.joined(separator: "\n"))
+            }
+            if !c.suffix.isEmpty {
+                parts.append("The line continues after the cursor with: “\(c.suffix)”. Your continuation must lead naturally into it and must not repeat it.")
+            }
+            let label = c.fieldLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let what = label.isEmpty ? "this field" : "the field labeled “\(label)”"
+            parts.append(kind == .value ? "Write only the value for \(what)." : "Write what belongs in \(what).")
+            return parts.joined(separator: "\n\n")
+        }
         var parts = background(c)
         if !c.vocabulary.isEmpty { parts.append("Names and terms the user uses: " + c.vocabulary.joined(separator: ", ")) }
         if !c.voiceExamples.isEmpty {
@@ -167,6 +227,11 @@ enum Prompt {
         // A trailing space in the prefill makes small models stop immediately; Clean re-adds the spacing.
         var prefill = c.prefix
         while prefill.hasSuffix(" ") { prefill.removeLast() }
+        // A focused field is filled as that field. A draft with no field and no page stays a sentence.
+        if FieldFacts.kind(c) != .sentence {
+            let w = ChatTemplate.wrap(model: model, system: system(c), user: user(c), prefill: prefill)
+            return (w.prompt, w.stops + ["\n"])
+        }
         // Filling a gap needs the instructions about what follows, so only text at the end of a line goes in the user's own turn.
         if c.suffix.isEmpty, let own = ownMessage(c, model: model, draft: prefill) { return (own.prompt, own.stops + ["\n"]) }
         let w = ChatTemplate.wrap(model: model, system: system(c), user: user(c), prefill: prefill)
@@ -359,7 +424,7 @@ enum Health: Equatable {
         case .off: return "Off"
         case .noPermission: return "Needs Accessibility and Input Monitoring permission"
         case .busy: return "Mac is busy: only finishing words for now"
-        case .modelDown: return "Ollama isn't answering"
+        case .modelDown: return "The model isn't answering"
         case .modelMissing(let m): return "Model \(m) isn't installed"
         case .unreadable(let a): return "Couldn't read the text box in \(a)"
         case .ready: return "Ready"
@@ -416,6 +481,97 @@ enum ScreenLines {
             kept.append(t)
         }
         return kept.reversed().joined(separator: "\n")
+    }
+
+    /// Short lines beside a form field. Sentence-length lines stay out; those belong to `clean`.
+    static func labels(_ lines: [String], skipping: String = "", maxChars: Int = 200) -> String {
+        let skip = plain(skipping)
+        var seen = Set<String>()
+        var kept: [String] = []
+        var used = 0
+        for line in lines.reversed() {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let words = t.split(separator: " ")
+            guard (1...8).contains(words.count), t.count <= 60 else { continue }
+            let p = plain(t)
+            guard p.count >= 3, p != skip, seen.insert(p).inserted else { continue }
+            if used + t.count > maxChars { break }
+            used += t.count
+            kept.append(t)
+        }
+        return kept.reversed().joined(separator: "\n")
+    }
+}
+
+/// When a short field is a form control, and what in the user's résumé answers its label.
+enum FieldFacts {
+    static func isSearch(_ label: String) -> Bool {
+        let s = label.lowercased()
+        return ["search", "find", "filter", "omnibox", "go to", "query"].contains { s.contains($0) }
+    }
+
+    /// The label is asking for a fact a résumé would hold. "File name" does not count.
+    static func wantsFact(_ label: String) -> Bool {
+        let words = label.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        let exact: Set<String> = ["institution", "school", "college", "university", "employer", "company",
+                                  "organization", "organisation", "phone", "email", "address", "city",
+                                  "degree", "major", "occupation", "certification", "license", "licence"]
+        if words.contains(where: { exact.contains($0) }) { return true }
+        if words == ["name"] { return true }
+        if words.contains("name") && words.contains(where: { ["first", "last", "full", "legal", "middle", "given", "family"].contains($0) }) { return true }
+        if words.contains("title") && words.contains("job") { return true }
+        return false
+    }
+
+    static func clip(_ s: String, maxChars: Int = 1800) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.count <= maxChars ? t : String(t.prefix(maxChars))
+    }
+
+    enum Kind { case value, field, sentence }
+
+    /// `.value` is a short fact. `.field` is any other focused control, including a long message, a comment, and a search box. `.sentence` is a draft with no field and no page.
+    static func kind(_ c: PromptContext) -> Kind {
+        let typed = c.prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = c.fieldLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let near = !c.nearby.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let page = !c.screenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let resume = !clip(c.resume).isEmpty
+        let facts = !c.facts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let short = typed.count <= 60 && !c.prefix.contains("\n")
+        if isSearch(label) { return (near || page || typed.count >= 3) ? .field : .sentence }
+        if short && !label.isEmpty && wantsFact(label) && (resume || facts || near) { return .value }
+        if short && label.isEmpty && near && wantsFact(c.nearby) && (resume || facts) { return .value }
+        if !label.isEmpty || near || page { return .field }
+        return .sentence
+    }
+
+    static func filling(_ c: PromptContext) -> Bool { kind(c) != .sentence }
+
+    /// Résumé lines and saved answers go in a fact field. A search box and a comment do not take them.
+    static func includeFacts(_ c: PromptContext) -> Bool {
+        let label = c.fieldLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isSearch(label) { return false }
+        if wantsFact(label) { return true }
+        return label.isEmpty && wantsFact(c.nearby)
+    }
+
+    /// Whether to read the field at all. Three typed characters always qualify. A blank box qualifies when it has a label, or when it is a single line and a résumé or a saved answer is available.
+    static func shouldLook(typed: String, label: String, singleLine: Bool, resumeSaved: Bool, factsSaved: Bool = false) -> Bool {
+        let t = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.count >= 3 { return true }
+        guard t.count <= 60, !typed.contains("\n"), !isSearch(label) else { return false }
+        if !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return singleLine && (resumeSaved || factsSaved)
+    }
+}
+
+// MARK: - How text gets into the field
+
+enum Insertion {
+    /// A long suggestion is pasted. Typed characters start to get lost once the string is long.
+    static func usesPaste(_ text: String) -> Bool {
+        text.count > 40 || text.contains("\n")
     }
 }
 
@@ -670,6 +826,191 @@ final class VoiceStore {
     }
 }
 
+// MARK: - Short answers remembered per site
+
+struct FactEntry: Codable, Equatable {
+    var text: String
+    var label: String
+    var domain: String
+    var date: Date
+    var app: String
+    var window: String
+    var nearby: String
+
+    init(text: String, label: String, domain: String, date: Date, app: String = "", window: String = "", nearby: String = "") {
+        self.text = text
+        self.label = label
+        self.domain = domain
+        self.date = date
+        self.app = app
+        self.window = window
+        self.nearby = nearby
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = try c.decode(String.self, forKey: .text)
+        label = try c.decode(String.self, forKey: .label)
+        domain = try c.decode(String.self, forKey: .domain)
+        date = try c.decode(Date.self, forKey: .date)
+        app = try c.decodeIfPresent(String.self, forKey: .app) ?? ""
+        window = try c.decodeIfPresent(String.self, forKey: .window) ?? ""
+        nearby = try c.decodeIfPresent(String.self, forKey: .nearby) ?? ""
+    }
+}
+
+/// Short field values, kept per site. A school name typed once can fill the next Institution field.
+final class FactStore {
+    private(set) var entries: [FactEntry] = []
+    let url: URL
+    static let maxEntries = 400
+
+    private let key: SymmetricKey
+
+    init(dir: URL) {
+        url = dir.appendingPathComponent("facts.json")
+        key = Self.secret(dir)
+        entries = Self.load(url, key: key)
+    }
+
+    /// Key lives in the keychain. A copy sits in the folder only when the keychain will not take it, so the file can still be read back.
+    private static func secret(_ dir: URL) -> SymmetricKey {
+        let keyURL = dir.appendingPathComponent("facts.key")
+        if let s = Keychain.get(account: "facts"), let d = Data(base64Encoded: s), d.count == 32 {
+            return SymmetricKey(data: d)
+        }
+        if let d = try? Data(contentsOf: keyURL), d.count == 32 { return SymmetricKey(data: d) }
+        let raw = SymmetricKey(size: .bits256)
+        let data = raw.withUnsafeBytes { Data($0) }
+        Keychain.set(data.base64EncodedString(), account: "facts")
+        if Keychain.get(account: "facts") == nil {
+            try? data.write(to: keyURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+        }
+        return raw
+    }
+
+    private static func load(_ url: URL, key: SymmetricKey) -> [FactEntry] {
+        guard let d = try? Data(contentsOf: url) else { return [] }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        if let plain = try? dec.decode([FactEntry].self, from: d) { return plain }
+        guard let box = try? AES.GCM.SealedBox(combined: d), let opened = try? AES.GCM.open(box, using: key) else { return [] }
+        return (try? dec.decode([FactEntry].self, from: opened)) ?? []
+    }
+
+    static func normalize(_ s: String) -> String {
+        s.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    /// One long token, or a run of digits, that looks like a password or a card number.
+    static func looksSecret(_ text: String) -> Bool {
+        let compact = text.filter { !$0.isWhitespace }
+        let digits = compact.filter { $0.isNumber }
+        if digits.count >= 12 && digits.count + 2 >= compact.count { return true }
+        let parts = text.split(whereSeparator: { $0.isWhitespace })
+        guard parts.count == 1 else { return false }
+        let w = String(parts[0])
+        if w.contains("@") || w.contains("/") || w.contains(".") { return false }
+        guard w.count >= 12 else { return false }
+        return w.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+    }
+
+    /// A finished short answer. One letter, a sentence, a search, or a secret is not one.
+    static func worthSaving(_ text: String, label: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 2, t.count <= 80, !t.contains("\n") else { return false }
+        guard t.contains(where: { $0.isLetter || $0.isNumber }) else { return false }
+        let words = t.split(whereSeparator: { $0.isWhitespace })
+        guard (1...8).contains(words.count) else { return false }
+        if FieldFacts.isSearch(label) { return false }
+        let lab = label.lowercased()
+        if ["password", "passwd", "secret", "pin", "ssn", "social security", "cvv", "cvc"].contains(where: { lab.contains($0) }) { return false }
+        if looksSecret(t) { return false }
+        if !lab.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, normalize(t) == normalize(label) { return false }
+        return true
+    }
+
+    static func trimmed(_ entries: [FactEntry], max: Int = maxEntries) -> [FactEntry] {
+        entries.count > max ? Array(entries.suffix(max)) : entries
+    }
+
+    @discardableResult
+    func record(_ text: String, label: String, domain: String, app: String = "", window: String = "", nearby: String = "", now: Date = Date()) -> Bool {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let site = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !site.isEmpty, Self.worthSaving(clean, label: label) else { return false }
+        let key = Self.normalize(clean)
+        let lab = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let around = String(nearby.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
+        // A shorter stub on this site is the same answer, half typed.
+        entries.removeAll { e in e.domain == site && key.hasPrefix(Self.normalize(e.text) + " ") }
+        if entries.contains(where: { $0.domain == site && Self.normalize($0.text).hasPrefix(key + " ") }) { return false }
+        if let i = entries.firstIndex(where: { $0.domain == site && Self.normalize($0.text) == key }) {
+            entries[i].date = now
+            if !lab.isEmpty { entries[i].label = lab }
+            if !app.isEmpty { entries[i].app = app }
+            if !window.isEmpty { entries[i].window = window }
+            if !around.isEmpty { entries[i].nearby = around }
+            let e = entries.remove(at: i)
+            entries.append(e)
+        } else {
+            entries.append(FactEntry(text: clean, label: lab, domain: site, date: now, app: app, window: window, nearby: around))
+        }
+        entries = Self.trimmed(entries)
+        save()
+        return true
+    }
+
+    /// The answer plus where it was typed, so two fields that share a name stay distinct.
+    static func describe(_ e: FactEntry) -> String {
+        var bits: [String] = []
+        for s in [e.label, e.domain, e.app, e.window, e.nearby] {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty && !bits.contains(t) { bits.append(t) }
+        }
+        return bits.isEmpty ? e.text : e.text + " (" + bits.joined(separator: ", ") + ")"
+    }
+
+    /// Same site first, then the same label from anywhere else. Newest first.
+    func lines(domain: String, label: String, limit: Int = 6) -> [String] {
+        guard limit > 0 else { return [] }
+        let lab = Self.normalize(label)
+        let here = entries.filter { $0.domain == domain }.sorted { $0.date > $1.date }
+        let elsewhere = lab.isEmpty ? [] : entries.filter { $0.domain != domain && Self.normalize($0.label) == lab }.sorted { $0.date > $1.date }
+        var out: [String] = []
+        var seen = Set<String>()
+        for e in here + elsewhere {
+            if seen.insert(Self.normalize(e.text)).inserted { out.append(Self.describe(e)) }
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    func merge(_ other: [FactEntry]) -> Int {
+        var added = 0
+        for e in other {
+            if let i = entries.firstIndex(where: { $0.domain == e.domain && Self.normalize($0.text) == Self.normalize(e.text) }) {
+                if e.date > entries[i].date { entries[i] = e }
+            } else {
+                entries.append(e)
+                added += 1
+            }
+        }
+        entries = Self.trimmed(entries.sorted { $0.date < $1.date })
+        save()
+        return added
+    }
+
+    func deleteAll() { entries = []; save() }
+
+    private func save() {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        guard let plain = try? enc.encode(entries), let sealed = try? AES.GCM.seal(plain, using: key).combined else { return }
+        try? sealed.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
+
 // MARK: - Statistics
 
 /// The menu bar counter: exact up to four digits, then shortened so it stays narrow.
@@ -678,6 +1019,52 @@ enum WordCount {
         if n < 10_000 { return String(n) }
         if n < 1_000_000 { return "\(n / 1000)k" }
         return String(format: "%.1fM", Double(n / 100_000) / 10)
+    }
+}
+
+/// The menu bar icon and its count, drawn on the same dark capsule as the items beside it.
+enum MenuPlatter {
+    /// Sampled from the dark capsules already in this menu bar.
+    static let fill = NSColor(srgbRed: 28 / 255, green: 33 / 255, blue: 42 / 255, alpha: 1)
+
+    static func image(icon: NSImage, count: String) -> NSImage {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
+        let text = count as NSString
+        let textSize = text.size(withAttributes: attrs)
+        let iconH: CGFloat = 16
+        let iconW = icon.size.height > 0 ? icon.size.width / icon.size.height * iconH : iconH
+        let padX: CGFloat = 3
+        let gap: CGFloat = 2
+        // The status button is 24pt tall. thickness still reports 22, so a 22pt image sits a point short of the system pills.
+        let height: CGFloat = 24
+        let width = padX + iconW + gap + ceil(textSize.width) + padX
+        let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+            fill.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: height / 2, yRadius: height / 2).fill()
+            icon.draw(in: NSRect(x: padX, y: (height - iconH) / 2, width: iconW, height: iconH))
+            text.draw(at: NSPoint(x: padX + iconW + gap, y: (height - textSize.height) / 2), withAttributes: attrs)
+            return true
+        }
+        img.isTemplate = false
+        img.accessibilityDescription = "Ghost Writer"
+        return img
+    }
+
+    /// A menu-bar symbol painted white, so it reads on the dark capsule.
+    static func symbol(_ name: String) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: "Ghost Writer") else { return nil }
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        let sized = base.withSymbolConfiguration(cfg) ?? base
+        let side: CGFloat = 15
+        let out = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            NSColor.white.setFill()
+            rect.fill()
+            sized.draw(in: rect, from: .zero, operation: .destinationIn, fraction: 1)
+            return true
+        }
+        out.isTemplate = false
+        return out
     }
 }
 
@@ -740,7 +1127,7 @@ enum Sync {
     /// Merges this Mac's history with the encrypted file in `folder`, then writes the merged result back.
     /// Returns how many entries were new to this Mac.
     @discardableResult
-    static func syncNow(store: VoiceStore, folder: URL, passphrase: String) throws -> Int {
+    static func syncNow(store: VoiceStore, folder: URL, passphrase: String, facts: FactStore? = nil) throws -> Int {
         let file = folder.appendingPathComponent("ghosty-voice.sync")
         let k = key(passphrase)
         var added = 0
@@ -754,6 +1141,18 @@ enum Sync {
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
         let sealed = try AES.GCM.seal(try enc.encode(store.entries), using: k)
         try sealed.combined!.write(to: file, options: .atomic)
+        if let facts {
+            let factsFile = folder.appendingPathComponent("ghosty-facts.sync")
+            if let blob = try? Data(contentsOf: factsFile) {
+                guard let box = try? AES.GCM.SealedBox(combined: blob) else { throw SyncError.corrupt }
+                guard let plain = try? AES.GCM.open(box, using: k) else { throw SyncError.badPassphrase }
+                let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+                guard let remote = try? dec.decode([FactEntry].self, from: plain) else { throw SyncError.corrupt }
+                _ = facts.merge(remote)
+            }
+            let factSealed = try AES.GCM.seal(try enc.encode(facts.entries), using: k)
+            try factSealed.combined!.write(to: factsFile, options: .atomic)
+        }
         return added
     }
 }
@@ -958,7 +1357,136 @@ struct LiveSuggestion {
     func matches(field: String) -> Bool { field.hasSuffix(String((prefix + typed).suffix(100))) }
 }
 
-// MARK: - Local model (Ollama)
+/// The last finished completion. Reused for a few seconds while the same field still has the same text beside it.
+struct CompletionCache {
+    struct Ask: Equatable {
+        var model: String
+        var field: String
+        var page: String
+        var draft: String
+    }
+
+    struct Slot: Equatable {
+        var ask: Ask
+        var completion: String
+        var at: Date
+    }
+
+    var slot: Slot?
+    static let ttl: TimeInterval = 8
+
+    static func norm(_ s: String) -> String {
+        s.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    static func fieldKey(_ label: String) -> String { norm(label) }
+
+    /// Short labels beside the field are the page. The wider read changes as the user types, so it counts only when there are no labels.
+    static func pageKey(nearby: String, screen: String) -> String {
+        let near = norm(nearby)
+        return near.isEmpty ? norm(screen) : near
+    }
+
+    /// What is left of the cached completion. Nil when the field, the page, or the draft no longer matches.
+    mutating func rest(model: String, field: String, page: String, draft: String, now: Date = Date()) -> String? {
+        guard var s = slot, now.timeIntervalSince(s.at) < Self.ttl else { return nil }
+        guard s.ask.model == model, s.ask.field == field, s.ask.page == page else { return nil }
+        let full = s.ask.draft + s.completion
+        guard full.hasPrefix(draft) else { return nil }
+        let left = String(full.dropFirst(draft.count))
+        guard !left.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        s.at = now
+        slot = s
+        return left
+    }
+
+    mutating func store(model: String, field: String, page: String, draft: String, completion: String, now: Date = Date()) {
+        guard !completion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        slot = Slot(ask: Ask(model: model, field: field, page: page, draft: draft), completion: completion, at: now)
+    }
+}
+
+// MARK: - Packaged model catalog
+
+/// The nine published models Cotypist lists. Ghost Writer downloads the one you pick. It does not ship the weights.
+enum ModelCatalog {
+    struct Model: Equatable {
+        var tag: String
+        var name: String
+        var tier: String
+        /// Unified memory this model needs before the rest of the Mac still has room.
+        var minGB: Int
+    }
+
+    /// Instruct weights. The plain `qwen3:4b` tag is the thinking model, which is the wrong one for a suggestion.
+    static let defaultTag = "qwen3:4b-instruct"
+
+    static let all: [Model] = [
+        Model(tag: "gemma4:e2b", name: "Gemma 4 E2B", tier: "Light", minGB: 8),
+        Model(tag: "qwen3:1.7b", name: "Qwen 3 1.7B", tier: "Light", minGB: 8),
+        Model(tag: "gemma3:1b", name: "Gemma 3 1B", tier: "Light", minGB: 8),
+        Model(tag: "gemma4:e4b", name: "Gemma 4 E4B", tier: "Mid", minGB: 16),
+        Model(tag: defaultTag, name: "Qwen 3 4B", tier: "Mid", minGB: 16),
+        Model(tag: "gemma3:4b", name: "Gemma 3 4B", tier: "Mid", minGB: 16),
+        Model(tag: "qwen3:8b", name: "Qwen 3 8B", tier: "Large", minGB: 16),
+        Model(tag: "gemma4:26b", name: "Gemma 4 26B A4B", tier: "Large", minGB: 32),
+        Model(tag: "qwen3:30b-instruct", name: "Qwen 3 30B-A3B", tier: "Large", minGB: 32),
+    ]
+
+    static func memoryGB(_ bytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Int {
+        max(1, Int(bytes / (1024 * 1024 * 1024)))
+    }
+
+    /// 16 GB and up starts on Qwen 3 4B, which keeps up on this Mac. A smaller Mac starts on Gemma 3 1B.
+    static func recommended(memoryGB: Int) -> String {
+        memoryGB >= 16 ? defaultTag : "gemma3:1b"
+    }
+
+    static func model(tag: String) -> Model? { all.first { $0.tag == tag } }
+
+    static func isInstalled(_ names: [String], tag: String) -> Bool {
+        names.contains { $0 == tag || $0.hasPrefix(tag + ":") }
+    }
+
+    /// A model this Mac can hold is fetched on its own. The two largest stay a manual download.
+    static func shouldFetch(_ tag: String, memoryGB: Int) -> Bool {
+        guard let m = model(tag: tag) else { return true }
+        return fits(m, memoryGB: memoryGB)
+    }
+
+    static func fits(_ m: Model, memoryGB: Int) -> Bool { memoryGB >= m.minGB }
+
+    static func title(_ m: Model, memoryGB: Int, installed: Bool) -> String {
+        var t = "\(m.tier): \(m.name)"
+        if !fits(m, memoryGB: memoryGB) { t += " (needs \(m.minGB) GB)" }
+        if installed { t += " ✓" }
+        return t
+    }
+}
+
+/// Ghost Writer listens on its own port. A URL you set to somewhere else is left alone.
+enum ModelHome {
+    static let port = 11435
+    static let managed = "http://127.0.0.1:11435"
+    private static let retired: Set<String> = [
+        "http://localhost:11434", "http://127.0.0.1:11434",
+        "http://localhost:11434/", "http://127.0.0.1:11434/",
+    ]
+
+    static func baseURL(env: [String: String], saved: String?) -> String {
+        if let e = env["GHOSTY_URL"], !e.isEmpty { return e }
+        if let s = saved, !s.isEmpty, !retired.contains(s) { return s }
+        return managed
+    }
+
+    static func manages(_ url: String) -> Bool {
+        guard let u = URL(string: url), let host = u.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" else { return false }
+        return (u.port ?? 80) == port
+    }
+}
+
+// MARK: - Local model (Ollama API)
 
 private final class StreamDelegate: NSObject, URLSessionDataDelegate {
     var reader: StreamReader

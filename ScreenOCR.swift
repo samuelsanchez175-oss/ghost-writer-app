@@ -26,7 +26,10 @@ final class ScreenReader {
     private var timing = LookTiming()
     private var accessible: (at: Date, blocks: [String]) = (.distantPast, [])
     private var pictured: (at: Date, field: CGRect?, lines: [SeenLine], blocks: [String]) = (.distantPast, nil, [], [])
-    private var walking = false, capturing = false
+    private var near: (at: Date, caret: CGRect, lines: [String]) = (.distantPast, .zero, [])
+    private var cropEpoch: UUID?
+    private var waiters: [([String]) -> Void] = []
+    private var walking = false, capturing = false, cropping = false
     private var noPictureUntil = Date.distantPast
     private let queue = DispatchQueue(label: "ghosty.visible-text", qos: .utility)
     static let keep: TimeInterval = 120
@@ -75,15 +78,67 @@ final class ScreenReader {
         return nil
     }
 
+    /// Reads a tight crop around the caret, including one- and two-word labels. Does not wait for a pause, and does not replace the wider picture used to finish a retyped sentence. Calls `done` on the main queue.
+    func freshLabels(caret: CGRect, field: CGRect?, done: @escaping ([String]) -> Void) {
+        guard flag("screenOCR", true), Self.allowed, #available(macOS 14.0, *) else { done([]); return }
+        if Date().timeIntervalSince(near.at) < 2,
+           abs(near.caret.midX - caret.midX) < 80, abs(near.caret.midY - caret.midY) < 40 {
+            done(near.lines); return
+        }
+        waiters.append(done)
+        if cropping { return }
+        cropping = true
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let epoch = UUID()
+        cropEpoch = epoch
+        // shortcut: a crop that takes longer than 3s lets the suggestion go out with the previous read
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.cropEpoch == epoch else { return }
+            self.cropEpoch = nil
+            self.cropping = false
+            let pending = self.waiters
+            self.waiters = []
+            pending.forEach { $0(self.near.lines) }
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let lines = await ScreenReader.cropLook(pid: pid, caret: caret, field: field)
+            let texts = lines.map { $0.text }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                let current = self.cropEpoch == epoch
+                // A newer crop owns the read. A timed-out crop can still refresh the cache once nothing else is in flight.
+                if current || self.cropEpoch == nil { self.near = (Date(), caret, texts) }
+                guard current else { return }
+                self.cropping = false
+                self.cropEpoch = nil
+                let pending = self.waiters
+                self.waiters = []
+                pending.forEach { $0(texts) }
+            }
+        }
+    }
+
+    /// Short lines above the caret from the wider picture. The fresh crop is what the next suggestion waits on.
+    func labels(caret: CGRect, field: CGRect?) -> [String] {
+        guard flag("screenOCR", true), Date().timeIntervalSince(pictured.at) < Self.keep else { return [] }
+        return SeenText.above(caret: caret, field: field, pictured.lines)
+    }
+
     /// What is on screen that bears on the draft, for the model.
     func text(field: CGRect?, caret: CGRect, draft: String) -> String {
-        // Accessibility text is long and exact, so only the paragraphs that share words with the draft go in.
+        var parts: [String] = []
+        // Paragraphs that share words with the draft, plus the lines around the caret even when they share none.
         if Date().timeIntervalSince(accessible.at) < Self.keep {
             let related = Relevance.filter(accessible.blocks.map { String($0.prefix(300)) }.joined(separator: "\n"), draft: draft, maxChars: 500)
-            if !related.isEmpty { return related }
+            if !related.isEmpty { parts.append(related) }
         }
-        guard flag("screenOCR", true), Date().timeIntervalSince(pictured.at) < Self.keep else { return "" }
-        return ScreenLines.clean(SeenText.above(caret: caret, field: field, pictured.lines), draft: draft)
+        guard flag("screenOCR", true), Date().timeIntervalSince(pictured.at) < Self.keep else { return parts.joined(separator: "\n") }
+        let above = SeenText.above(caret: caret, field: field, pictured.lines)
+        let labels = ScreenLines.labels(above)
+        let sentences = ScreenLines.clean(above, draft: draft)
+        if !labels.isEmpty { parts.append(labels) }
+        if !sentences.isEmpty { parts.append(sentences) }
+        return parts.joined(separator: "\n")
     }
 
     /// Captures the display being typed on, or only the window in use when other windows are switched off, and reads it.
@@ -112,5 +167,28 @@ final class ScreenReader {
         config.showsCursor = false
         guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else { return [] }
         return OCR.lines(in: image, area: area)
+    }
+
+    /// The band around the caret only, so a label read does not OCR the whole display.
+    @available(macOS 14.0, *)
+    private static func cropLook(pid: pid_t, caret: CGRect, field: CGRect?) async -> [SeenLine] {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return [] }
+        func mayRead(_ a: SCRunningApplication) -> Bool {
+            a.processID != getpid() && AppPrefs.recording(app: a.bundleIdentifier, domain: nil, global: true)
+        }
+        let at = CGPoint(x: (field ?? caret).midX, y: (field ?? caret).midY)
+        guard let display = content.displays.first(where: { $0.frame.contains(at) }) ?? content.displays.first else { return [] }
+        if let owner = content.applications.first(where: { $0.processID == pid }), !mayRead(owner) { return [] }
+        let crop = SeenText.neighborhood(caret: caret, field: field, limit: display.frame)
+        guard !crop.isNull else { return [] }
+        let filter = SCContentFilter(display: display, including: content.applications.filter(mayRead), exceptingWindows: [])
+        let local = SeenText.localCrop(crop, display: display.frame)
+        let config = SCStreamConfiguration()
+        config.sourceRect = local
+        config.width = max(1, Int(local.width * 2))
+        config.height = max(1, Int(local.height * 2))
+        config.showsCursor = false
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else { return [] }
+        return OCR.lines(in: image, area: crop)
     }
 }
